@@ -12,14 +12,12 @@ use craft_update::{CheckResultDialog, CheckResultResponse};
 pub(crate) struct Runtime {
     #[cfg(not(target_arch = "wasm32"))]
     updater: Updater,
-    /// The desktop app turns the check at start on; tests and the web build leave it off.
+    /// Upstream FilmCraft update checks are disabled in NephClip.
     #[cfg(not(target_arch = "wasm32"))]
+    #[allow(dead_code)]
     startup_check: bool,
     #[cfg(not(target_arch = "wasm32"))]
     check_requested: bool,
-    /// The context of the last frame, to wake the UI when a check is queued from a menu callback.
-    #[cfg(not(target_arch = "wasm32"))]
-    repaint: Option<egui::Context>,
     pub(crate) manual_window_open: bool,
 }
 
@@ -32,51 +30,27 @@ impl Default for Runtime {
             startup_check: false,
             #[cfg(not(target_arch = "wasm32"))]
             check_requested: false,
-            #[cfg(not(target_arch = "wasm32"))]
-            repaint: None,
             manual_window_open: false,
         }
     }
 }
 
 impl FilmcraftApp {
-    /// Whether the app asks for a newer release when it starts (off until the desktop app turns it on).
+    /// Upstream FilmCraft update checks are disabled in NephClip.
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn set_startup_update_check(&mut self, on: bool) {
-        self.updates_rt.startup_check = on;
+    pub fn set_startup_update_check(&mut self, _on: bool) {
+        self.updates_rt.startup_check = false;
     }
 }
 
 pub(crate) fn check(app: &mut FilmcraftApp) -> Result<Value, String> {
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        app.updates_rt.check_requested = true;
-        app.updates_rt.manual_window_open = true;
-        if let Some(ctx) = &app.updates_rt.repaint {
-            ctx.request_repaint();
-        }
-        Ok(Value::Null)
-    }
-    #[cfg(target_arch = "wasm32")]
-    {
-        app.updates_rt.manual_window_open = true;
-        Ok(Value::Null)
-    }
+    // Upstream FilmCraft update checks are disabled in NephClip.
+    let _ = app;
+    Ok(Value::Null)
 }
 
 pub(crate) fn tick(app: &mut FilmcraftApp, ctx: &egui::Context) {
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        let rt = &mut app.updates_rt;
-        rt.repaint = Some(ctx.clone());
-        if std::mem::take(&mut rt.check_requested) {
-            rt.updater.check_now(ctx);
-        } else if rt.startup_check {
-            rt.updater.check_at_start(ctx);
-        }
-        rt.updater.tick(ctx);
-    }
-    #[cfg(target_arch = "wasm32")]
+    // Upstream FilmCraft update checks are disabled in NephClip: never poll GitHub releases.
     let _ = (app, ctx);
 }
 
@@ -161,12 +135,8 @@ fn result_window_open(open: bool, status: &Status, check_requested: bool) -> boo
     !matches!(status, Status::Idle) || (open && check_requested)
 }
 
-/// Starts an update that waits for the app to exit. Called from `on_exit`; dropping the updater
-/// does the same, and later calls do nothing.
+/// Upstream FilmCraft self-updates are disabled in NephClip.
 pub(crate) fn exiting(app: &mut FilmcraftApp) {
-    #[cfg(not(target_arch = "wasm32"))]
-    app.updates_rt.updater.start_pending_update();
-    #[cfg(target_arch = "wasm32")]
     let _ = app;
 }
 
