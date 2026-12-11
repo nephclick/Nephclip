@@ -602,19 +602,21 @@ fn first_audio_media(app: &FilmcraftApp) -> Option<(u64, String)> {
                 if let Some((root, _, _)) = app.session.project.resolve_media(clip.item)
                     && let Some(item) = app.session.project.item(root)
                     && let Some(m) = item.as_media()
-                    && !m.path.is_empty()
+                    && let filmcraft_project::MediaRef::File { path } = &m.media
+                    && !path.is_empty()
                 {
-                    return Some((root.0, m.path.clone()));
+                    return Some((root.0, path.clone()));
                 }
             }
         }
     }
     for item in app.session.project.items.values() {
         if let Some(m) = item.as_media()
-            && m.info.audio.is_some()
-            && !m.path.is_empty()
+            && m.info.audio().is_some()
+            && let filmcraft_project::MediaRef::File { path } = &m.media
+            && !path.is_empty()
         {
-            return Some((item.id.0, m.path.clone()));
+            return Some((item.id.0, path.clone()));
         }
     }
     None

@@ -9,7 +9,7 @@
 use std::path::{Path, PathBuf};
 
 use filmcraft_engine::settings::AiPrefs;
-use filmcraft_project::{ItemKind, TrackKind};
+use filmcraft_project::{ItemKind, MediaRef, TrackKind};
 use filmcraft_time::TICKS_PER_SECOND;
 use serde_json::{Value, json};
 
@@ -129,9 +129,9 @@ pub fn workspace_context(app: &FilmcraftApp) -> Value {
             media_items.push(json!({
                 "id": item.id.0,
                 "name": item.name,
-                "path": m.path,
+                "path": match &m.media { MediaRef::File { path } => path.as_str(), MediaRef::Generator(_) => "" },
                 "hasVideo": m.info.video.is_some(),
-                "hasAudio": m.info.audio.is_some(),
+                "hasAudio": m.info.audio().is_some(),
                 "durationSec": (m.duration().0 as f64 / TICKS_PER_SECOND as f64 * 100.0).round() / 100.0,
             }));
         }
