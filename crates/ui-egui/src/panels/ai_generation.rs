@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 
 use crate::FilmcraftApp;
 use crate::ai::{self, AiJob, Director};
+use crate::ai_agent::{self, AgentLogEntry, SkillMode};
 use crate::icons::{self, Icon};
 use crate::theme::Tokens;
 
@@ -32,6 +33,8 @@ pub enum AiTab {
 struct Draft {
     tab: AiTab,
     edit_prompt: String,
+    skill_mode: SkillMode,
+    agent_log: Vec<AgentLogEntry>,
     director: Director,
     title_prompt: String,
     title_style: &'static str,
@@ -54,6 +57,8 @@ enum Want {
     Graphic,
     Test,
     Edit(String),
+    Transcribe,
+    Skill(&'static str),
     Video(String, f64),
     Performance,
 }
@@ -63,6 +68,8 @@ impl Default for Draft {
         Draft {
             tab: AiTab::Edit,
             edit_prompt: String::new(),
+            skill_mode: SkillMode::All,
+            agent_log: Vec::new(),
             director: Director { new_sequence: true, ..Default::default() },
             title_prompt: String::new(),
             title_style: "title",
@@ -588,6 +595,140 @@ fn apply_local_ai_edit(app: &mut FilmcraftApp, prompt: &str) -> Result<String, S
     Err(tl!("Configure your online server API key in Settings to execute custom AI editing commands.").into())
 }
 
+fn first_audio_media(app: &FilmcraftApp) -> Option<(u64, String)> {
+    if let Some(q) = app.session.active_sequence() {
+        for tr in &q.audio_tracks {
+            for clip in &tr.items {
+                if let Some((root, _, _)) = app.session.project.resolve_media(clip.item)
+                    && let Some(item) = app.session.project.item(root)
+                    && let Some(m) = item.as_media()
+                    && !m.path.is_empty()
+                {
+                    return Some((root.0, m.path.clone()));
+                }
+            }
+        }
+    }
+    for item in app.session.project.items.values() {
+        if let Some(m) = item.as_media()
+            && m.info.audio.is_some()
+            && !m.path.is_empty()
+        {
+            return Some((item.id.0, m.path.clone()));
+        }
+    }
+    None
+}
+
+fn trigger_transcription(app: &mut FilmcraftApp, ctx: &egui::Context, d: &mut Draft, create_captions: bool) -> Result<String, String> {
+    if app.session.is_enabled("sequence.transcribe") {
+        app.session.execute("sequence.transcribe", json!({})).map_err(|e| e.to_string())?;
+        if create_captions {
+            let _ = app.session.execute("transcript.createCaptions", json!({"maxChars": 42}));
+        }
+        return Ok("Transcribed sequence locally.".into());
+    }
+    let Some((item_id, path)) = first_audio_media(app) else {
+        return Err("Import a video or audio clip first to transcribe it.".into());
+    };
+    let job = ai_agent::spawn_ai_transcription(ctx, &app.session.prefs.ai, path, item_id, create_captions)?;
+    d.job = Some((job, Want::Transcribe));
+    Ok("Transcribing video audio with OpenRouter AI…".into())
+}
+
+fn execute_agent_plan(app: &mut FilmcraftApp, ctx: &egui::Context, d: &mut Draft, response: &str, prompt: &str) -> Result<String, String> {
+    let Some(start) = response.find('{') else {
+        return apply_llm_edit_response(app, response, prompt);
+    };
+    let Some(end) = response.rfind('}') else {
+        return apply_llm_edit_response(app, response, prompt);
+    };
+    let Some(json_str) = response.get(start..=end) else {
+        return apply_llm_edit_response(app, response, prompt);
+    };
+    let Ok(val) = serde_json::from_str::<Value>(json_str) else {
+        return apply_llm_edit_response(app, response, prompt);
+    };
+
+    if let Some(reply) = val.get("reply").and_then(Value::as_str)
+        && !reply.trim().is_empty()
+    {
+        d.agent_log.push(AgentLogEntry { role: "agent", text: reply.trim().to_string() });
+    }
+
+    let Some(steps) = val.get("steps").and_then(Value::as_array) else {
+        return apply_llm_edit_response(app, response, prompt);
+    };
+
+    let mut ran = 0usize;
+    let mut last_msg = String::new();
+    for step in steps {
+        let tool = step.get("tool").and_then(Value::as_str).unwrap_or("");
+        let outcome: Result<String, String> = match tool {
+            "command" => {
+                let id = step.get("id").and_then(Value::as_str).unwrap_or("");
+                let params = step.get("params").cloned().unwrap_or_else(|| json!({}));
+                if id.is_empty() {
+                    Err("Missing command id".into())
+                } else {
+                    app.session.execute(id, params).map(|_| format!("Ran {id}")).map_err(|e| format!("{id}: {e}"))
+                }
+            }
+            "animate" | "gsap_motion" => {
+                if let Some(cid) = step.get("clipId").and_then(Value::as_u64) {
+                    let _ = app.session.execute("timeline.select", json!({"clips": [cid]}));
+                }
+                let style = step.get("style").or_else(|| step.get("preset")).and_then(Value::as_str).unwrap_or("slide");
+                animate_clip(app, style)
+            }
+            "transition" => {
+                let effect = step.get("effect").and_then(Value::as_str).unwrap_or("cross_dissolve");
+                apply_ai_transition(app, effect)
+            }
+            "add_title" => {
+                let style = step.get("style").and_then(Value::as_str).unwrap_or("title");
+                let text = step.get("text").and_then(Value::as_str).unwrap_or(prompt);
+                place_title(app, style, text).map(|_| format!("Added {style} title"))
+            }
+            "transcribe" => {
+                let cap = step.get("createCaptions").and_then(Value::as_bool).unwrap_or(true);
+                trigger_transcription(app, ctx, d, cap)
+            }
+            "remotion" | "hyperframes" | "sculta_3d" => {
+                let sprompt = step.get("prompt").and_then(Value::as_str).unwrap_or(prompt).to_string();
+                let secs = step.get("seconds").and_then(Value::as_f64).unwrap_or(5.0);
+                let kind: &'static str = match tool {
+                    "remotion" => "remotion",
+                    "hyperframes" => "hyperframes",
+                    _ => "sculta_3d",
+                };
+                let job = ai_agent::spawn_skill_bridge(ctx, &app.session.prefs.ai, kind, sprompt, secs);
+                d.job = Some((job, Want::Skill(kind)));
+                Ok(format!("Started {kind} skill pipeline…"))
+            }
+            _ => continue,
+        };
+        match outcome {
+            Ok(msg) => {
+                ran += 1;
+                d.agent_log.push(AgentLogEntry { role: "tool", text: format!("✓ {msg}") });
+                last_msg = msg;
+            }
+            Err(err) => {
+                d.agent_log.push(AgentLogEntry { role: "error", text: format!("✗ {err}") });
+                last_msg = err;
+            }
+        }
+    }
+    if ran == 0 && !d.agent_log.is_empty() {
+        Ok(last_msg)
+    } else if ran > 0 {
+        Ok(format!("Executed {ran} agent step(s): {last_msg}"))
+    } else {
+        Ok("Agent replied with no timeline changes.".into())
+    }
+}
+
 fn apply_llm_edit_response(app: &mut FilmcraftApp, response: &str, prompt: &str) -> Result<String, String> {
     if let Some(start) = response.find('{')
         && let Some(end) = response.rfind('}')
@@ -662,10 +803,50 @@ pub fn show(app: &mut FilmcraftApp, ctx: &egui::Context) -> bool {
                 }
                 d.say(tl!("Text generated for the template's fields."), false);
             }
-            (Want::Edit(prompt), Ok(text)) => match apply_llm_edit_response(app, &text, &prompt) {
+            (Want::Edit(prompt), Ok(text)) => match execute_agent_plan(app, ctx, &mut d, &text, &prompt) {
                 Ok(msg) => d.say(msg, false),
                 Err(e) => d.say(e, true),
             },
+            (Want::Transcribe, Ok(payload)) => match ai_agent::apply_ai_transcription(app, &payload) {
+                Ok(msg) => {
+                    d.agent_log.push(AgentLogEntry { role: "tool", text: format!("✓ {msg}") });
+                    d.say(msg, false);
+                }
+                Err(e) => {
+                    d.agent_log.push(AgentLogEntry { role: "error", text: format!("✗ {e}") });
+                    d.say(e, true);
+                }
+            },
+            (Want::Skill(skill), Ok(payload)) => {
+                if let Ok(v) = serde_json::from_str::<Value>(&payload)
+                    && v.get("kind").and_then(Value::as_str) == Some("media")
+                    && let Some(path) = v.get("path").and_then(Value::as_str)
+                {
+                    let label = v.get("prompt").and_then(Value::as_str).unwrap_or(skill);
+                    match place_imported_video(app, path, label) {
+                        Ok(msg) => {
+                            d.agent_log.push(AgentLogEntry { role: "tool", text: format!("✓ {msg}") });
+                            d.say(msg, false);
+                        }
+                        Err(e) => d.say(e, true),
+                    }
+                } else {
+                    let prompt_txt = serde_json::from_str::<Value>(&payload)
+                        .ok()
+                        .and_then(|v| v.get("prompt").and_then(Value::as_str).map(str::to_string))
+                        .unwrap_or_else(|| skill.to_string());
+                    let title_text = offline_text(&prompt_txt, "title");
+                    let placed = place_title(app, "title", &title_text).and_then(|_| animate_clip(app, "bounce"));
+                    match placed {
+                        Ok(_) => {
+                            let msg = format!("Built {skill} animated graphic on timeline: {title_text}");
+                            d.agent_log.push(AgentLogEntry { role: "tool", text: format!("✓ {msg}") });
+                            d.say(msg, false);
+                        }
+                        Err(e) => d.say(e, true),
+                    }
+                }
+            }
             (Want::Video(prompt, _), Ok(video_path)) => match place_imported_video(app, &video_path, &prompt) {
                 Ok(msg) => d.say(msg, false),
                 Err(e) => d.say(e, true),
@@ -714,49 +895,63 @@ pub fn show(app: &mut FilmcraftApp, ctx: &egui::Context) -> bool {
                     heading(
                         ui,
                         &t,
-                        tl!("Edit timeline with AI"),
-                        tl!("Instruct AI to animate text, add transitions, cut/delete clips, or generate content."),
+                        "NephClip Autonomous AI Video Agent",
+                        "Controls all timeline tools, transcribes video, and uses Remotion, Hyperframes, GSAP & Sculta 3D skills via OpenRouter.",
                     );
+                    let skills = ai_agent::installed_skills(&prefs);
+                    let skill_line = if skills.is_empty() {
+                        "Skills: Built-in NephClip Engine Tools".to_string()
+                    } else {
+                        format!("Installed Skills Active: {}", skills.join(" · "))
+                    };
+                    ui.label(RichText::new(skill_line).size(11.5).color(t.accent));
+                    ui.add_space(4.0);
+                    field_label(ui, &t, "Agent Skill Focus");
+                    if let Some(m) = choices(app, ui, "skillMode", d.skill_mode, &SkillMode::ALL) {
+                        d.skill_mode = m;
+                    }
+                    ui.add_space(6.0);
                     field_label(ui, &t, tl!("Quick actions"));
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-                        let quick_actions = [
-                            ("✨ Animate Text (Slide In)", "Animate the text to slide in from bottom with smooth ease"),
-                            ("🔍 Animate Text (Zoom In)", "Animate the text to zoom in"),
-                            ("🌫 Animate Text (Fade In)", "Animate text with smooth fade in"),
-                            ("🎬 Add Cross Dissolve", "Add cross dissolve transition"),
-                            ("⬛ Add Dip to Black", "Add dip to black transition"),
-                            ("✂️ Split at Playhead", "Split clip at playhead"),
-                            ("🧲 Ripple Delete", "Ripple delete selection and close gap"),
-                            ("✨ Auto-Generate Captions", "Create captions for selected audio"),
-                        ];
-                        for (label, prompt_text) in quick_actions {
-                            let btn = ui.button(RichText::new(label).size(12.0));
-                            if btn.clicked() {
-                                d.edit_prompt = prompt_text.to_string();
-                                if keyed {
-                                    let system = "You are an intelligent video editing assistant for NephClip. \
-                                    Return ONLY a single valid JSON object representing the action to perform: \
-                                    {\"action\": \"animate\", \"style\": \"slide\"|\"zoom\"|\"fade\"|\"bounce\"} \
-                                    {\"action\": \"transition\", \"effect\": \"cross_dissolve\"|\"dip_to_black\"|\"dip_to_white\"|\"wipe\"|\"slide\"|\"push\"} \
-                                    {\"action\": \"split\"} \
-                                    {\"action\": \"ripple_delete\"} \
-                                    {\"action\": \"add_title\", \"style\": \"title\"|\"lower_third\"|\"caption\", \"text\": string}";
-                                    if let Ok(req) = ai::Request::from_prefs(&prefs, system, &d.edit_prompt, true) {
-                                        d.job = Some((ai::spawn(ctx, req), Want::Edit(d.edit_prompt.clone())));
-                                        d.say(tlf!("Editing with {provider}…", provider = ai::provider_label(&prefs.provider)), false);
-                                    } else {
-                                        match apply_local_ai_edit(app, &d.edit_prompt) {
-                                            Ok(msg) => d.say(msg, false),
-                                            Err(e) => d.say(e, true),
-                                        }
-                                    }
-                                } else {
-                                    match apply_local_ai_edit(app, &d.edit_prompt) {
-                                        Ok(msg) => d.say(msg, false),
-                                        Err(e) => d.say(e, true),
-                                    }
+                        if ui.button(RichText::new("🎙 Transcribe & Captions").size(12.0)).clicked() && !busy {
+                            match trigger_transcription(app, ctx, &mut d, true) {
+                                Ok(msg) => {
+                                    d.agent_log.push(AgentLogEntry { role: "tool", text: msg.clone() });
+                                    d.say(msg, false);
                                 }
+                                Err(e) => d.say(e, true),
+                            }
+                        }
+                        if ui.button(RichText::new("🎬 Remotion Motion Graphic").size(12.0)).clicked() && !busy {
+                            let p = if d.edit_prompt.trim().is_empty() { "Modern kinetic title intro" } else { d.edit_prompt.trim() };
+                            d.job = Some((ai_agent::spawn_skill_bridge(ctx, &prefs, "remotion", p.into(), 5.0), Want::Skill("remotion")));
+                            d.say("Running Remotion motion-graphic pipeline…", false);
+                        }
+                        if ui.button(RichText::new("🧊 Sculta 3D Model").size(12.0)).clicked() && !busy {
+                            let p = if d.edit_prompt.trim().is_empty() { "Stylized 3D studio product render" } else { d.edit_prompt.trim() };
+                            d.job = Some((ai_agent::spawn_skill_bridge(ctx, &prefs, "sculta_3d", p.into(), 5.0), Want::Skill("sculta_3d")));
+                            d.say("Running Sculta 3D prompt pipeline…", false);
+                        }
+                        if ui.button(RichText::new("⚡ GSAP Bounce").size(12.0)).clicked() && !busy {
+                            match animate_clip(app, "bounce") {
+                                Ok(msg) => {
+                                    d.agent_log.push(AgentLogEntry { role: "tool", text: format!("✓ {msg}") });
+                                    d.say(msg, false);
+                                }
+                                Err(e) => d.say(e, true),
+                            }
+                        }
+                        if ui.button(RichText::new("✂️ Split").size(12.0)).clicked() && !busy {
+                            match apply_local_ai_edit(app, "Split clip at playhead") {
+                                Ok(msg) => d.say(msg, false),
+                                Err(e) => d.say(e, true),
+                            }
+                        }
+                        if ui.button(RichText::new("🧲 Ripple Delete").size(12.0)).clicked() && !busy {
+                            match apply_local_ai_edit(app, "Ripple delete selection") {
+                                Ok(msg) => d.say(msg, false),
+                                Err(e) => d.say(e, true),
                             }
                         }
                     });
@@ -767,39 +962,58 @@ pub fn show(app: &mut FilmcraftApp, ctx: &egui::Context) -> bool {
                         ui,
                         "aiGen.editPrompt",
                         &mut d.edit_prompt,
-                        tl!("e.g. Animate the text to slide in from bottom, or Add a cross dissolve transition"),
+                        "e.g. Transcribe this video and add captions, cut the first 3 seconds, add a cinematic Lumetri look, or create a Remotion/GSAP title intro",
                     );
                     ui.add_space(GAP);
                     ui.horizontal(|ui| {
                         let can_apply = !busy && !d.edit_prompt.trim().is_empty();
-                        let r = primary(ui, &t, tl!("Apply with AI"), can_apply);
-                        app.auto.add("aiGen.applyEdit", r.rect, "Apply with AI");
+                        let r = primary(ui, &t, "Run AI Agent", can_apply);
+                        app.auto.add("aiGen.applyEdit", r.rect, "Run AI Agent");
                         if busy {
                             ui.spinner();
                         }
                         if r.clicked() {
                             if keyed {
-                                let system = "You are an intelligent video editing assistant for NephClip. \
-                                Return ONLY a single valid JSON object representing the action to perform, matching one of these shapes: \
-                                {\"action\": \"animate\", \"style\": \"slide\"|\"zoom\"|\"fade\"|\"bounce\"} \
-                                {\"action\": \"transition\", \"effect\": \"cross_dissolve\"|\"dip_to_black\"|\"dip_to_white\"|\"wipe\"|\"slide\"|\"push\"} \
-                                {\"action\": \"split\"} \
-                                {\"action\": \"ripple_delete\"} \
-                                {\"action\": \"add_title\", \"style\": \"title\"|\"lower_third\"|\"caption\", \"text\": string}";
-                                match ai::Request::from_prefs(&prefs, system, &d.edit_prompt, true) {
+                                let user_text = d.edit_prompt.trim().to_string();
+                                d.agent_log.push(AgentLogEntry { role: "user", text: user_text.clone() });
+                                let system = ai_agent::agent_system_prompt(&prefs, d.skill_mode);
+                                let ws = ai_agent::workspace_context(app);
+                                let full_prompt = format!("User request: {user_text}\n\nLive NephClip workspace JSON:\n{ws}");
+                                match ai::Request::from_prefs(&prefs, &system, &full_prompt, true) {
                                     Ok(req) => {
-                                        d.job = Some((ai::spawn(ctx, req), Want::Edit(d.edit_prompt.clone())));
+                                        d.job = Some((ai::spawn(ctx, req), Want::Edit(user_text)));
                                         d.say(tlf!("Editing with {provider}…", provider = ai::provider_label(&prefs.provider)), false);
                                     }
-                                    Err(e) => {
-                                        d.say(e, true);
-                                    }
+                                    Err(e) => d.say(e, true),
                                 }
                             } else {
-                                d.say(tl!("Configure your online server API key in Settings to edit with AI."), true);
+                                d.say("Add your OpenRouter API key in the Settings tab (or Settings ▸ AI Agent & OpenRouter) to run the AI Agent.", true);
+                            }
+                        }
+                        if secondary(ui, "Undo Agent Edit", !busy).clicked() {
+                            match app.session.execute("edit.undo", json!({})) {
+                                Ok(_) => d.say("Undid last edit.", false),
+                                Err(e) => d.say(e.to_string(), true),
                             }
                         }
                     });
+                    if !d.agent_log.is_empty() {
+                        ui.add_space(8.0);
+                        ui.group(|ui| {
+                            ui.set_width(WIDTH - 16.0);
+                            egui::ScrollArea::vertical().max_height(130.0).stick_to_bottom(true).show(ui, |ui| {
+                                for entry in d.agent_log.iter().rev().take(20).rev() {
+                                    let (prefix, col) = match entry.role {
+                                        "user" => ("You: ", t.text),
+                                        "agent" => ("Agent: ", t.accent),
+                                        "error" => ("", t.danger),
+                                        _ => ("", t.text_dim),
+                                    };
+                                    ui.add(egui::Label::new(RichText::new(format!("{prefix}{}", entry.text)).size(11.5).color(col)).wrap());
+                                }
+                            });
+                        });
+                    }
                 }
                 AiTab::Create => {
                     heading(
@@ -1130,7 +1344,28 @@ pub fn show(app: &mut FilmcraftApp, ctx: &egui::Context) -> bool {
                             let _ = app.session.execute("prefs.set", json!({"key": "ai.model", "value": m}));
                         }
                         ui.end_row();
+                        ui.label(RichText::new("Skills folder").size(12.0).color(t.text_dim));
+                        let mut sd = prefs.skills_dir.clone();
+                        let r = ui.add(egui::TextEdit::singleline(&mut sd).hint_text("~/.agents/skills (Remotion, Sculta, Hyperframes, GSAP)").desired_width(WIDTH - 170.0));
+                        app.auto.add("aiGen.skillsDir", r.rect, "Skills folder");
+                        if r.changed() {
+                            let _ = app.session.execute("prefs.set", json!({"key": "ai.skillsDir", "value": sd}));
+                        }
+                        ui.end_row();
                     });
+                    if prefs.provider == "openrouter" {
+                        ui.add_space(6.0);
+                        field_label(ui, &t, "Quick OpenRouter Model Presets (or type any model ID above)");
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+                            for (model_id, label) in ai_agent::OPENROUTER_MODELS {
+                                let selected = prefs.model.trim() == *model_id || (prefs.model.trim().is_empty() && *model_id == ai::OPENROUTER_FREE_MODEL);
+                                if ui.selectable_label(selected, RichText::new(*label).size(11.5)).clicked() {
+                                    let _ = app.session.execute("prefs.set", json!({"key": "ai.model", "value": *model_id}));
+                                }
+                            }
+                        });
+                    }
                     ui.add_space(GAP);
                     ui.horizontal(|ui| {
                         let r = secondary(ui, tl!("Test Connection"), keyed && !busy);

@@ -603,22 +603,26 @@ pub(super) static CATEGORIES: &[Category] = &[
     },
     Category {
         id: "ai",
-        title: "AI Generation",
+        title: "AI Agent & OpenRouter",
         rows: &[
             Row::Group(
-                "API Keys",
+                "OpenRouter (Recommended — Any Model)",
                 &[
-                    f("ai.openrouterKey", "OpenRouter API Key (Free models supported)", Kind::Text, true),
+                    f("ai.openrouterKey", "OpenRouter API Key", Kind::Text, true),
+                    f("ai.provider", "Active Provider", Kind::Choice(AI_PROVIDERS), true),
+                    f("ai.model", "AI Model ID (e.g. anthropic/claude-sonnet-4, google/gemini-2.5-flash, openrouter/free)", Kind::Text, true),
+                    f("ai.skillsDir", "Skills Directory (Remotion, Sculta, Hyperframes, GSAP; blank = ~/.agents/skills)", Kind::Text, true),
+                ],
+            ),
+            Row::Group(
+                "Other Providers (Optional)",
+                &[
                     f("ai.googleKey", "Google AI (Gemini) API Key", Kind::Text, true),
                     f("ai.openaiKey", "OpenAI API Key", Kind::Text, true),
                     f("ai.claudeKey", "Claude (Anthropic) API Key", Kind::Text, true),
                     f("ai.serverUrl", "Custom Server URL", Kind::Text, true),
                     f("ai.serverKey", "Custom Server API Key", Kind::Text, true),
                 ],
-            ),
-            Row::Group(
-                "Default Provider",
-                &[f("ai.provider", "Provider", Kind::Choice(AI_PROVIDERS), true), f("ai.model", "Model (blank = provider default)", Kind::Text, true)],
             ),
         ],
     },

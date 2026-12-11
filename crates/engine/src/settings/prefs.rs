@@ -444,10 +444,12 @@ pub struct AiPrefs {
     pub server_url: String,
     /// Custom Server API Key
     pub server_key: String,
-    /// Preferred AI Provider: "google", "openai", "claude", "openrouter", "custom"
+    /// Preferred AI Provider: "openrouter", "google", "openai", "claude", "custom"
     pub provider: String,
     /// Model id sent to the provider; blank uses the provider's default.
     pub model: String,
+    /// Folder containing agent skills (Remotion, Sculta, Hyperframes, GSAP); blank uses ~/.agents/skills.
+    pub skills_dir: String,
 }
 
 impl Default for AiPrefs {
@@ -459,8 +461,9 @@ impl Default for AiPrefs {
             openai_key: String::new(),
             server_url: String::new(),
             server_key: String::new(),
-            provider: "google".into(),
+            provider: "openrouter".into(),
             model: String::new(),
+            skills_dir: String::new(),
         }
     }
 }

@@ -25,6 +25,10 @@ impl AiJob {
     pub fn poll(&self) -> Option<Answer> {
         self.slot.lock().unwrap_or_else(PoisonError::into_inner).take()
     }
+
+    pub(crate) fn slot_arc(&self) -> Arc<Mutex<Option<Answer>>> {
+        Arc::clone(&self.slot)
+    }
 }
 
 /// The providers, as stored in `ai.provider`, with their display names.
@@ -120,6 +124,11 @@ pub fn spawn(ctx: &egui::Context, req: Request) -> AiJob {
         *job.slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(Err("AI generation needs the desktop app".into()));
     }
     job
+}
+
+/// A value for a curl config file: quoted, with `\` and `"` escaped and no raw line breaks.
+pub(crate) fn quoted_curl(s: &str) -> String {
+    quoted(s)
 }
 
 /// A value for a curl config file: quoted, with `\` and `"` escaped and no raw line breaks.

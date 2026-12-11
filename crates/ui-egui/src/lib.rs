@@ -39,6 +39,7 @@ macro_rules! tlf {
 }
 
 pub mod ai;
+pub mod ai_agent;
 pub mod automation;
 pub mod brand;
 pub mod calc;
