@@ -12,8 +12,7 @@
 use std::collections::HashMap;
 
 use filmcraft_project::{
-    ClipId, EffectInstance, ItemId, Label, Marker, MarkerId, MarkerKind, SequenceSettings, TrackItem, TrackKind, Transition, TransitionAlign, TransitionId,
-    find_effect,
+    EffectInstance, ItemId, Label, Marker, MarkerId, MarkerKind, SequenceSettings, TrackKind, Transition, TransitionAlign, TransitionId, find_effect,
 };
 use filmcraft_time::{FrameRate, TICKS_PER_SECOND, Tick};
 use roxmltree::{Document, Node};
@@ -410,8 +409,7 @@ fn import_xml(text: &str, opts: &ImportOptions, report: &mut Report) -> Result<I
                         .map(|(k, _)| format!("{k}:{}", start.0));
                     let link = link_key.map(|lk| *link_groups.entry(lk).or_insert_with(|| b.link_id()));
 
-                    let clip_id = ClipId(b.p.alloc_id());
-                    let mut clip = TrackItem::new(clip_id, media_item_id, clip_name, start, duration, source_in);
+                    let mut clip = b.clip(media_item_id, kind, &clip_name, start, duration, source_in);
                     clip.label = if kind == TrackKind::Video { Label::Iris } else { Label::Caribbean };
                     clip.link = link;
 
@@ -459,16 +457,18 @@ fn import_xml(text: &str, opts: &ImportOptions, report: &mut Report) -> Result<I
                         && s1 > s0
                     {
                         let tname = child_text(tnode, "EffectName").or_else(|| child_text(tnode, "MatchName")).unwrap_or("Cross Dissolve");
-                        let effect = map_premiere_transition(tname, kind == TrackKind::Audio).to_string();
-                        if let Some(tr) = seq.tracks_mut(kind).get_mut(ti) {
+                        let eff_id = map_premiere_transition(tname, kind == TrackKind::Audio);
+                        if let Some(def) = find_effect(eff_id)
+                            && let Some(tr) = seq.tracks_mut(kind).get_mut(ti)
+                        {
                             tr.transitions.push(Transition {
                                 id: TransitionId(b.p.alloc_id()),
-                                effect,
+                                effect: def.instance(),
                                 start: s0,
                                 duration: s1 - s0,
                                 from: None,
                                 to: None,
-                                align: TransitionAlign::Center,
+                                align: TransitionAlign::CenterAtCut,
                                 reverse: false,
                             });
                         }
