@@ -1634,7 +1634,7 @@ pub fn show_quick_bar(app: &mut FilmcraftApp, ctx: &egui::Context) -> bool {
     }
 
     let screen = ctx.content_rect();
-    let focus_id = egui::Id::new("nephclip-quick-ai-focused");
+    let focus_id = egui::Id::unique("nephclip-quick-ai-focused");
     let already_focused: bool = ctx.data(|x| x.get_temp(focus_id)).unwrap_or(false);
     egui::Window::new("✨ Quick AI Edit (Cmd+Shift+B)")
         .id(egui::Id::unique("NephClip Quick AI Bar"))
@@ -1739,11 +1739,10 @@ pub fn show_quick_bar(app: &mut FilmcraftApp, ctx: &egui::Context) -> bool {
                     }
                 });
             }
-
-            if crate::widgets::escape_closes(ctx) {
-                open = false;
-            }
         });
+    if crate::widgets::escape_closes(ctx) {
+        open = false;
+    }
 
     ctx.data_mut(|x| x.insert_temp(draft_id, d));
     if !open && app.dialog == Some(crate::Dialog::AiQuickEdit) {
