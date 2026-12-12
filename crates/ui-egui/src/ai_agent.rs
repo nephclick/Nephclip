@@ -249,7 +249,8 @@ pub fn capture_playhead_frame_data_url(app: &FilmcraftApp) -> Option<String> {
         let seq_id = app.session.state.active_sequence?;
         let t = app.session.playhead();
         let opts = filmcraft_render::RenderOptions { scale: 0.25, ..Default::default() };
-        let (w_usize, h_usize, rgba) = filmcraft_render::render_sequence_rgba8(&app.session.project, seq_id, t, opts, &|id| app.session.source(id));
+        let provider = app.session.media.provider(std::sync::Arc::new(app.session.project.clone()), app.session.services.clone());
+        let (w_usize, h_usize, rgba) = filmcraft_render::render_sequence_rgba8(&app.session.project, seq_id, t, opts, &provider);
         let w = u32::try_from(w_usize).ok()?;
         let h = u32::try_from(h_usize).ok()?;
         if w == 0 || h == 0 {
