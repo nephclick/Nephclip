@@ -249,7 +249,7 @@ pub fn capture_playhead_frame_data_url(app: &FilmcraftApp) -> Option<String> {
         let seq_id = app.session.state.active_sequence?;
         let t = app.session.playhead();
         let opts = filmcraft_render::RenderOptions { scale: 0.25, ..Default::default() };
-        let (w_usize, h_usize, rgba) = filmcraft_render::render_sequence_rgba8(&app.session.project, seq_id, t, opts, &app.session.media);
+        let (w_usize, h_usize, rgba) = filmcraft_render::render_sequence_rgba8(&app.session.project, seq_id, t, opts, &|id| app.session.source(id));
         let w = u32::try_from(w_usize).ok()?;
         let h = u32::try_from(h_usize).ok()?;
         if w == 0 || h == 0 {
@@ -461,13 +461,15 @@ pub fn spawn_cli_request(ctx: &egui::Context, cli: DetectedCli, prompt: String) 
     let ctx_clone = ctx.clone();
     #[cfg(not(target_arch = "wasm32"))]
     {
+        let cli_id = cli.id;
+        let cli_label = cli.label;
         let run = move || {
-            let res = std::panic::catch_unwind(|| run_local_cli_sync(&cli, &prompt)).unwrap_or_else(|_| Err(format!("{} failed unexpectedly", cli.label)));
+            let res = std::panic::catch_unwind(|| run_local_cli_sync(&cli, &prompt)).unwrap_or_else(|_| Err(format!("{cli_label} failed unexpectedly")));
             *slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(res);
             ctx_clone.request_repaint();
         };
-        if let Err(e) = std::thread::Builder::new().name(format!("ai-cli-{}", cli.id)).spawn(run) {
-            return Err(format!("Could not start {} worker: {e}", cli.label));
+        if let Err(e) = std::thread::Builder::new().name(format!("ai-cli-{cli_id}")).spawn(run) {
+            return Err(format!("Could not start {cli_label} worker: {e}"));
         }
         Ok(job)
     }

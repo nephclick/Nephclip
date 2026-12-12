@@ -353,8 +353,8 @@ fn hover_cursor(app: &mut FilmcraftApp, ui: &mut egui::Ui, seq: &Sequence, layou
             let did_snap = snapped != raw;
             if did_snap {
                 // Full-height snap guide across all tracks so razor snapping is unmistakable
-                let y0 = layout.rows.first().map_or(layout.body.min.y, |r| r.rect.min.y);
-                let y1 = layout.rows.last().map_or(layout.body.max.y, |r| r.rect.max.y);
+                let y0 = layout.rows.first().map_or(layout.content.min.y, |r| r.rect.min.y);
+                let y1 = layout.rows.last().map_or(layout.content.max.y, |r| r.rect.max.y);
                 ui.painter().line_segment([pos2(x, y0), pos2(x, y1)], Stroke::new(1.5, app.tokens.accent));
             }
             let target_track = match g {
@@ -362,8 +362,8 @@ fn hover_cursor(app: &mut FilmcraftApp, ui: &mut egui::Ui, seq: &Sequence, layou
                 _ => None,
             };
             if mods.shift {
-                let y0 = layout.rows.first().map_or(layout.body.min.y, |r| r.rect.min.y);
-                let y1 = layout.rows.last().map_or(layout.body.max.y, |r| r.rect.max.y);
+                let y0 = layout.rows.first().map_or(layout.content.min.y, |r| r.rect.min.y);
+                let y1 = layout.rows.last().map_or(layout.content.max.y, |r| r.rect.max.y);
                 ui.painter().line_segment([pos2(x, y0), pos2(x, y1)], Stroke::new(1.5, Color32::WHITE));
             } else if let Some(track) = target_track
                 && let Some(row) = layout.rows.iter().find(|r| r.track == track)
