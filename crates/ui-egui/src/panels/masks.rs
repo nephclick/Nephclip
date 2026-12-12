@@ -1027,7 +1027,7 @@ fn magic_mask_overlay(app: &mut FilmcraftApp, ui: &mut egui::Ui, pic: Rect) {
 
     // Floating quick-control bar at the top of the Program Monitor.
     ui.painter().rect_filled(bar_rect, 6.0, Color32::from_rgba_unmultiplied(18, 20, 26, 228));
-    ui.painter().rect_stroke(bar_rect, 6.0, Stroke::new(1.0, t.border), egui::StrokeKind::Inside);
+    ui.painter().rect_stroke(bar_rect, 6.0, Stroke::new(1.0, t.control_border), egui::StrokeKind::Inside);
     let mut bui = ui.new_child(egui::UiBuilder::new().max_rect(bar_rect.shrink2(vec2(8.0, 2.0))).layout(egui::Layout::left_to_right(egui::Align::Center)));
     bui.spacing_mut().item_spacing.x = 6.0;
 

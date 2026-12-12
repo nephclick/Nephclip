@@ -1601,7 +1601,7 @@ pub fn show(app: &mut FilmcraftApp, ctx: &egui::Context) -> bool {
                                     Err(e) => d.say(e, true),
                                 }
                             }
-                        } else if primary(ui, "Download CoreML SAM 2 (~140 MB)", !busy).clicked() {
+                        } else if primary(ui, &t, "Download CoreML SAM 2 (~140 MB)", !busy).clicked() {
                             d.job = Some((ai_agent::spawn_sam2_download(ctx), Want::Sam2Download));
                             d.say("Downloading CoreML SAM 2 Small (Apache-2.0) in the background…", false);
                         }
