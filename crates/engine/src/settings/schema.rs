@@ -191,12 +191,13 @@ const TRANSCRIBE_SCOPE: &[(&str, &str)] =
 const MODELS: &[(&str, &str)] =
     &[("whisper-tiny", "Whisper tiny (fastest)"), ("whisper-base", "Whisper base (balanced)"), ("whisper-small", "Whisper small (most accurate)")];
 
-const AI_PROVIDERS: &[(&str, &str)] = &[
-    ("openrouter", "OpenRouter (Free models available)"),
-    ("google", "Google Gemini"),
-    ("openai", "OpenAI"),
-    ("claude", "Claude / Anthropic"),
-    ("custom", "Custom Server API"),
+const AI_BACKENDS: &[(&str, &str)] = &[
+    ("auto", "Auto (Local CLI Subscription if installed, else OpenRouter)"),
+    ("openrouter", "OpenRouter API Only"),
+    ("agy", "Local CLI: Antigravity (agy)"),
+    ("claude", "Local CLI: Claude Code (claude)"),
+    ("gemini", "Local CLI: Gemini CLI (gemini)"),
+    ("codex", "Local CLI: Codex (codex)"),
 ];
 
 const AUTO_SCROLL: &[(&str, &str)] = &[("noScroll", "No Scroll"), ("pageScroll", "Page Scroll"), ("smoothScroll", "Smooth Scroll")];
@@ -606,22 +607,20 @@ pub(super) static CATEGORIES: &[Category] = &[
         title: "AI Agent & OpenRouter",
         rows: &[
             Row::Group(
-                "OpenRouter (Recommended — Any Model)",
+                "OpenRouter API (Single API Provider)",
                 &[
                     f("ai.openrouterKey", "OpenRouter API Key", Kind::Text, true),
-                    f("ai.provider", "Active Provider", Kind::Choice(AI_PROVIDERS), true),
-                    f("ai.model", "AI Model ID (e.g. anthropic/claude-sonnet-4, google/gemini-2.5-flash, openrouter/free)", Kind::Text, true),
-                    f("ai.skillsDir", "Skills Directory (Remotion, Sculta, Hyperframes, GSAP; blank = ~/.agents/skills)", Kind::Text, true),
+                    b("ai.autoRoute", "Auto-route easy edits to Free/Fast model and complex/video tasks to Pro Gemini model", true),
+                    f("ai.model", "Fast / Free Model (easy edits, e.g. openrouter/free, google/gemini-2.5-flash)", Kind::Text, true),
+                    f("ai.proModel", "Pro / Video Model (complex edits, e.g. google/gemini-2.5-pro, google/gemini-2.5-flash)", Kind::Text, true),
+                    f("ai.imageModel", "Image Generation Model (e.g. google/gemini-2.5-flash-image-preview)", Kind::Text, true),
                 ],
             ),
             Row::Group(
-                "Other Providers (Optional)",
+                "Local Subscription CLI Bridge & Skills",
                 &[
-                    f("ai.googleKey", "Google AI (Gemini) API Key", Kind::Text, true),
-                    f("ai.openaiKey", "OpenAI API Key", Kind::Text, true),
-                    f("ai.claudeKey", "Claude (Anthropic) API Key", Kind::Text, true),
-                    f("ai.serverUrl", "Custom Server URL", Kind::Text, true),
-                    f("ai.serverKey", "Custom Server API Key", Kind::Text, true),
+                    f("ai.cliBridge", "AI Execution Backend", Kind::Choice(AI_BACKENDS), true),
+                    f("ai.skillsDir", "Skills Directory (Remotion, Sculta, Hyperframes, GSAP; blank = ~/.agents/skills)", Kind::Text, true),
                 ],
             ),
         ],

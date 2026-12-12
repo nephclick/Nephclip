@@ -86,19 +86,21 @@ pub struct Request {
     pub prompt: String,
     /// Ask for a JSON answer (where the provider has a switch for it).
     pub json: bool,
+    /// Optional base64 data URI (`data:image/png;base64,...`) for multimodal vision requests.
+    pub image_data_url: Option<String>,
 }
 
 impl Request {
     /// A request to the provider chosen in `prefs`; Err when it has no key.
     pub fn from_prefs(prefs: &AiPrefs, system: &str, prompt: &str, json: bool) -> Result<Request, String> {
-        let provider = prefs.provider.clone();
+        let provider = if !prefs.openrouter_key.trim().is_empty() { "openrouter".to_string() } else { prefs.provider.clone() };
         let key = key_of(prefs, &provider).trim().to_string();
         if key.is_empty() {
-            return Err(format!("No API key for {}: add one in the AI window's Settings tab.", provider_label(&provider)));
+            return Err("No OpenRouter API key set: add one in Settings ▸ AI Agent & OpenRouter.".into());
         }
         let model = if prefs.model.trim().is_empty() { default_model(&provider).to_string() } else { prefs.model.trim().to_string() };
         let server_url = prefs.server_url.clone();
-        Ok(Request { provider, key, model, server_url, system: system.into(), prompt: prompt.into(), json })
+        Ok(Request { provider, key, model, server_url, system: system.into(), prompt: prompt.into(), json, image_data_url: None })
     }
 }
 
@@ -171,14 +173,23 @@ fn http_parts(req: &Request) -> (String, Vec<String>, serde_json::Value) {
                 "fallbacks": "default",
             }),
         ),
-        "openrouter" => (
-            "https://openrouter.ai/api/v1/chat/completions".into(),
-            vec![format!("Authorization: Bearer {}", req.key)],
-            json!({
-                "model": req.model,
-                "messages": [{"role": "system", "content": req.system}, {"role": "user", "content": req.prompt}],
-            }),
-        ),
+        "openrouter" => {
+            let user_content = match &req.image_data_url {
+                Some(img_url) => json!([
+                    {"type": "text", "text": req.prompt},
+                    {"type": "image_url", "image_url": {"url": img_url}}
+                ]),
+                None => json!(req.prompt),
+            };
+            (
+                "https://openrouter.ai/api/v1/chat/completions".into(),
+                vec![format!("Authorization: Bearer {}", req.key)],
+                json!({
+                    "model": req.model,
+                    "messages": [{"role": "system", "content": req.system}, {"role": "user", "content": user_content}],
+                }),
+            )
+        }
         "openai" => (
             "https://api.openai.com/v1/chat/completions".into(),
             vec![format!("Authorization: Bearer {}", req.key)],
@@ -536,6 +547,7 @@ pub fn analyze_performance(ctx: &egui::Context, prefs: &AiPrefs, specs: &str) ->
             system: system.into(),
             prompt: specs.into(),
             json: true,
+            image_data_url: None,
         }
     } else {
         Request::from_prefs(prefs, system, specs, true)?

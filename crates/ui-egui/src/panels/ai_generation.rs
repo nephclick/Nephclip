@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 
 use crate::FilmcraftApp;
 use crate::ai::{self, AiJob, Director};
-use crate::ai_agent::{self, AgentLogEntry, SkillMode};
+use crate::ai_agent::{self, AgentLogEntry, DetectedCli, SkillMode};
 use crate::icons::{self, Icon};
 use crate::theme::Tokens;
 
@@ -35,6 +35,10 @@ struct Draft {
     edit_prompt: String,
     skill_mode: SkillMode,
     agent_log: Vec<AgentLogEntry>,
+    last_route: String,
+    detected_clis: Option<Vec<DetectedCli>>,
+    /// Connection test result: None = untested, Some((ok, message))
+    connection_status: Option<(bool, String)>,
     director: Director,
     title_prompt: String,
     title_style: &'static str,
@@ -56,8 +60,9 @@ enum Want {
     Title,
     Graphic,
     Test,
-    Edit(String),
+    Edit { prompt: String, retries: u8, route: String },
     Transcribe,
+    Image(String),
     Skill(&'static str),
     Video(String, f64),
     Performance,
@@ -70,6 +75,9 @@ impl Default for Draft {
             edit_prompt: String::new(),
             skill_mode: SkillMode::All,
             agent_log: Vec::new(),
+            last_route: String::new(),
+            detected_clis: None,
+            connection_status: None,
             director: Director { new_sequence: true, ..Default::default() },
             title_prompt: String::new(),
             title_style: "title",
@@ -638,7 +646,7 @@ fn trigger_transcription(app: &mut FilmcraftApp, ctx: &egui::Context, d: &mut Dr
     Ok("Transcribing video audio with OpenRouter AI…".into())
 }
 
-fn execute_agent_plan(app: &mut FilmcraftApp, ctx: &egui::Context, d: &mut Draft, response: &str, prompt: &str) -> Result<String, String> {
+fn execute_agent_plan(app: &mut FilmcraftApp, ctx: &egui::Context, d: &mut Draft, response: &str, prompt: &str, retries: u8) -> Result<String, String> {
     let Some(start) = response.find('{') else {
         return apply_llm_edit_response(app, response, prompt);
     };
@@ -663,6 +671,7 @@ fn execute_agent_plan(app: &mut FilmcraftApp, ctx: &egui::Context, d: &mut Draft
     };
 
     let mut ran = 0usize;
+    let mut errors = Vec::new();
     let mut last_msg = String::new();
     for step in steps {
         let tool = step.get("tool").and_then(Value::as_str).unwrap_or("");
@@ -692,9 +701,31 @@ fn execute_agent_plan(app: &mut FilmcraftApp, ctx: &egui::Context, d: &mut Draft
                 let text = step.get("text").and_then(Value::as_str).unwrap_or(prompt);
                 place_title(app, style, text).map(|_| format!("Added {style} title"))
             }
+            "fix_audio" => {
+                let preset = step.get("preset").and_then(Value::as_str).unwrap_or("voice_clean");
+                let target_db = step.get("targetDb").and_then(Value::as_f64).unwrap_or(-3.0);
+                ai_agent::apply_fix_audio(app, preset, target_db)
+            }
+            "cut_silences" => {
+                let min_gap = step.get("minGapSeconds").and_then(Value::as_f64).unwrap_or(0.75);
+                match ai_agent::apply_cut_silences(app, min_gap) {
+                    Err(e) if e == "NEEDS_TRANSCRIPT" => trigger_transcription(app, ctx, d, false),
+                    other => other,
+                }
+            }
             "transcribe" => {
                 let cap = step.get("createCaptions").and_then(Value::as_bool).unwrap_or(true);
                 trigger_transcription(app, ctx, d, cap)
+            }
+            "generate_image" => {
+                let iprompt = step.get("prompt").and_then(Value::as_str).unwrap_or(prompt).to_string();
+                match ai_agent::spawn_image_generation(ctx, &app.session.prefs.ai, iprompt.clone()) {
+                    Ok(job) => {
+                        d.job = Some((job, Want::Image(iprompt)));
+                        Ok("Generating AI image via OpenRouter…".into())
+                    }
+                    Err(e) => Err(e),
+                }
             }
             "remotion" | "hyperframes" | "sculta_3d" => {
                 let sprompt = step.get("prompt").and_then(Value::as_str).unwrap_or(prompt).to_string();
@@ -718,10 +749,23 @@ fn execute_agent_plan(app: &mut FilmcraftApp, ctx: &egui::Context, d: &mut Draft
             }
             Err(err) => {
                 d.agent_log.push(AgentLogEntry { role: "error", text: format!("✗ {err}") });
+                errors.push(err.clone());
                 last_msg = err;
             }
         }
     }
+
+    if !errors.is_empty() && retries == 0 && d.job.is_none() {
+        let clis = d.detected_clis.clone().unwrap_or_default();
+        let feedback = format!("Previous attempt had tool error(s): {}. Correct the parameters and retry.", errors.join("; "));
+        if let Ok((job, route)) = ai_agent::spawn_routed_agent_request(app, ctx, &app.session.prefs.ai, &clis, d.skill_mode, prompt, Some(&feedback)) {
+            d.last_route = route.clone();
+            d.agent_log.push(AgentLogEntry { role: "agent", text: "Auto-correcting tool parameters…".into() });
+            d.job = Some((job, Want::Edit { prompt: prompt.to_string(), retries: 1, route }));
+            return Ok("Self-correcting failed step…".into());
+        }
+    }
+
     if ran == 0 && !d.agent_log.is_empty() {
         Ok(last_msg)
     } else if ran > 0 {
@@ -805,8 +849,18 @@ pub fn show(app: &mut FilmcraftApp, ctx: &egui::Context) -> bool {
                 }
                 d.say(tl!("Text generated for the template's fields."), false);
             }
-            (Want::Edit(prompt), Ok(text)) => match execute_agent_plan(app, ctx, &mut d, &text, &prompt) {
-                Ok(msg) => d.say(msg, false),
+            (Want::Edit { prompt, retries, route }, Ok(text)) => {
+                d.last_route = route;
+                match execute_agent_plan(app, ctx, &mut d, &text, &prompt, retries) {
+                    Ok(msg) => d.say(msg, false),
+                    Err(e) => d.say(e, true),
+                }
+            }
+            (Want::Image(prompt), Ok(img_path)) => match place_imported_video(app, &img_path, &prompt) {
+                Ok(msg) => {
+                    d.agent_log.push(AgentLogEntry { role: "tool", text: format!("✓ {msg}") });
+                    d.say(msg, false);
+                }
                 Err(e) => d.say(e, true),
             },
             (Want::Transcribe, Ok(payload)) => match ai_agent::apply_ai_transcription(app, &payload) {
@@ -868,7 +922,16 @@ pub fn show(app: &mut FilmcraftApp, ctx: &egui::Context) -> bool {
                     d.say(tl!("Analysis complete."), false);
                 }
             }
-            (Want::Test, Ok(_)) => d.say(tlf!("{provider} answered: the key works.", provider = ai::provider_label(&app.session.prefs.ai.provider)), false),
+            (Want::Test, Ok(reply)) => {
+                let msg = format!("✓ Connected to OpenRouter ({})", reply.trim());
+                d.connection_status = Some((true, msg.clone()));
+                d.say(msg, false);
+            }
+            (Want::Test, Err(e)) => {
+                let msg = format!("✗ Not connected: {e}");
+                d.connection_status = Some((false, msg.clone()));
+                d.say(msg, true);
+            }
             (_, Err(e)) => d.say(e, true),
         }
     }
@@ -891,7 +954,11 @@ pub fn show(app: &mut FilmcraftApp, ctx: &egui::Context) -> bool {
             ui.separator();
             ui.add_space(GAP);
             let prefs = app.session.prefs.ai.clone();
-            let keyed = ai::configured(&prefs);
+            if d.detected_clis.is_none() {
+                d.detected_clis = Some(ai_agent::scan_local_clis());
+            }
+            let clis = d.detected_clis.clone().unwrap_or_default();
+            let keyed = ai_agent::any_backend_ready(&prefs, &clis);
             match d.tab {
                 AiTab::Edit => {
                     heading(
@@ -934,6 +1001,38 @@ pub fn show(app: &mut FilmcraftApp, ctx: &egui::Context) -> bool {
                             let p = if d.edit_prompt.trim().is_empty() { "Stylized 3D studio product render" } else { d.edit_prompt.trim() };
                             d.job = Some((ai_agent::spawn_skill_bridge(ctx, &prefs, "sculta_3d", p.into(), 5.0), Want::Skill("sculta_3d")));
                             d.say("Running Sculta 3D prompt pipeline…", false);
+                        }
+                        if ui.button(RichText::new("🔊 Fix Audio").size(12.0)).clicked() && !busy {
+                            match ai_agent::apply_fix_audio(app, "voice_clean", -3.0) {
+                                Ok(msg) => {
+                                    d.agent_log.push(AgentLogEntry { role: "tool", text: format!("✓ {msg}") });
+                                    d.say(msg, false);
+                                }
+                                Err(e) => d.say(e, true),
+                            }
+                        }
+                        if ui.button(RichText::new("✂️ Cut Silences").size(12.0)).clicked() && !busy {
+                            match ai_agent::apply_cut_silences(app, 0.75) {
+                                Ok(msg) => {
+                                    d.agent_log.push(AgentLogEntry { role: "tool", text: format!("✓ {msg}") });
+                                    d.say(msg, false);
+                                }
+                                Err(e) if e == "NEEDS_TRANSCRIPT" => match trigger_transcription(app, ctx, &mut d, false) {
+                                    Ok(msg) => d.say(msg, false),
+                                    Err(e2) => d.say(e2, true),
+                                },
+                                Err(e) => d.say(e, true),
+                            }
+                        }
+                        if ui.button(RichText::new("🖼 Create Image").size(12.0)).clicked() && !busy {
+                            let p = if d.edit_prompt.trim().is_empty() { "Cinematic studio background, 4k" } else { d.edit_prompt.trim() };
+                            match ai_agent::spawn_image_generation(ctx, &prefs, p.into()) {
+                                Ok(job) => {
+                                    d.job = Some((job, Want::Image(p.into())));
+                                    d.say("Generating AI image via OpenRouter…", false);
+                                }
+                                Err(e) => d.say(e, true),
+                            }
                         }
                         if ui.button(RichText::new("⚡ GSAP Bounce").size(12.0)).clicked() && !busy {
                             match animate_clip(app, "bounce") {
@@ -978,19 +1077,20 @@ pub fn show(app: &mut FilmcraftApp, ctx: &egui::Context) -> bool {
                             if keyed {
                                 let user_text = d.edit_prompt.trim().to_string();
                                 d.agent_log.push(AgentLogEntry { role: "user", text: user_text.clone() });
-                                let system = ai_agent::agent_system_prompt(&prefs, d.skill_mode);
-                                let ws = ai_agent::workspace_context(app);
-                                let full_prompt = format!("User request: {user_text}\n\nLive NephClip workspace JSON:\n{ws}");
-                                match ai::Request::from_prefs(&prefs, &system, &full_prompt, true) {
-                                    Ok(req) => {
-                                        d.job = Some((ai::spawn(ctx, req), Want::Edit(user_text)));
-                                        d.say(tlf!("Editing with {provider}…", provider = ai::provider_label(&prefs.provider)), false);
+                                match ai_agent::spawn_routed_agent_request(app, ctx, &prefs, &clis, d.skill_mode, &user_text, None) {
+                                    Ok((job, route)) => {
+                                        d.last_route = route.clone();
+                                        d.job = Some((job, Want::Edit { prompt: user_text, retries: 0, route: route.clone() }));
+                                        d.say(format!("Running agent ({route})…"), false);
                                     }
                                     Err(e) => d.say(e, true),
                                 }
                             } else {
-                                d.say("Add your OpenRouter API key in the Settings tab (or Settings ▸ AI Agent & OpenRouter) to run the AI Agent.", true);
+                                d.say("Add your OpenRouter API key in Settings (or scan for a Local CLI subscription).", true);
                             }
+                        }
+                        if !d.last_route.is_empty() {
+                            ui.label(RichText::new(&d.last_route).size(11.0).color(t.accent));
                         }
                         if secondary(ui, "Undo Agent Edit", !busy).clicked() {
                             match app.session.execute("edit.undo", json!({})) {
@@ -1311,77 +1411,136 @@ pub fn show(app: &mut FilmcraftApp, ctx: &egui::Context) -> bool {
                     }
                 }
                 AiTab::Settings => {
-                    heading(ui, &t, tl!("Provider and API keys"), tl!("Keys are stored in your NephClip preferences on this computer and sent only to the provider you choose. OpenRouter supports free models (default: openrouter/free)."));
-                    field_label(ui, &t, tl!("Provider"));
-                    let cur = prefs.provider.as_str();
-                    let items: Vec<(&str, &str)> = ai::PROVIDERS.to_vec();
-                    if let Some(p) = choices(app, ui, "provider", cur, &items) {
-                        let _ = app.session.execute("prefs.set", json!({"key": "ai.provider", "value": p}));
-                    }
-                    ui.add_space(GAP);
-                    egui::Grid::new("ai-keys").num_columns(2).spacing(vec2(GAP, 8.0)).min_col_width(140.0).show(ui, |ui| {
-                        for (key, label, value) in [
-                            ("ai.openrouterKey", tl!("OpenRouter API key"), prefs.openrouter_key.clone()),
-                            ("ai.googleKey", tl!("Gemini API key"), prefs.google_key.clone()),
-                            ("ai.openaiKey", tl!("OpenAI API key"), prefs.openai_key.clone()),
-                            ("ai.claudeKey", tl!("Claude API key"), prefs.claude_key.clone()),
-                            ("ai.serverUrl", tl!("Custom Server URL"), prefs.server_url.clone()),
-                            ("ai.serverKey", tl!("Custom Server key"), prefs.server_key.clone()),
-                        ] {
-                            ui.label(RichText::new(label).size(12.0).color(t.text_dim));
-                            let mut v = value;
-                            let is_pwd = !key.contains("serverUrl");
-                            let r = ui.add(egui::TextEdit::singleline(&mut v).password(is_pwd).desired_width(WIDTH - 170.0));
-                            app.auto.add(&format!("aiGen.{key}"), r.rect, label);
-                            if r.changed() {
-                                let _ = app.session.execute("prefs.set", json!({"key": key, "value": v}));
-                            }
-                            ui.end_row();
+                    heading(
+                        ui,
+                        &t,
+                        "OpenRouter API & Local CLI Subscriptions",
+                        "NephClip uses OpenRouter (with automatic Free/Fast → Pro Gemini/Video model routing) plus any installed local AI CLIs on your Mac.",
+                    );
+                    egui::Grid::new("ai-keys").num_columns(2).spacing(vec2(GAP, 8.0)).min_col_width(145.0).show(ui, |ui| {
+                        ui.label(RichText::new("OpenRouter API Key").size(12.0).color(t.text_dim));
+                        let mut k = prefs.openrouter_key.clone();
+                        let r = ui.add(egui::TextEdit::singleline(&mut k).password(true).hint_text("sk-or-v1-...").desired_width(WIDTH - 175.0));
+                        app.auto.add("aiGen.ai.openrouterKey", r.rect, "OpenRouter API Key");
+                        if r.changed() {
+                            d.connection_status = None;
+                            let _ = app.session.execute("prefs.set", json!({"key": "ai.provider", "value": "openrouter"}));
+                            let _ = app.session.execute("prefs.set", json!({"key": "ai.openrouterKey", "value": k}));
                         }
-                        ui.label(RichText::new(tl!("Model")).size(12.0).color(t.text_dim));
+                        ui.end_row();
+
+                        ui.label(RichText::new("Fast / Free Model").size(12.0).color(t.text_dim));
                         let mut m = prefs.model.clone();
-                        let r = ui.add(egui::TextEdit::singleline(&mut m).hint_text(ai::default_model(&prefs.provider)).desired_width(WIDTH - 170.0));
-                        app.auto.add("aiGen.model", r.rect, "Model");
+                        let r = ui.add(egui::TextEdit::singleline(&mut m).hint_text(ai::OPENROUTER_FREE_MODEL).desired_width(WIDTH - 175.0));
+                        app.auto.add("aiGen.model", r.rect, "Fast Model");
                         if r.changed() {
                             let _ = app.session.execute("prefs.set", json!({"key": "ai.model", "value": m}));
                         }
                         ui.end_row();
+
+                        ui.label(RichText::new("Pro / Video Model").size(12.0).color(t.text_dim));
+                        let mut pm = prefs.pro_model.clone();
+                        let r = ui.add(egui::TextEdit::singleline(&mut pm).hint_text("google/gemini-2.5-pro").desired_width(WIDTH - 175.0));
+                        app.auto.add("aiGen.proModel", r.rect, "Pro Video Model");
+                        if r.changed() {
+                            let _ = app.session.execute("prefs.set", json!({"key": "ai.proModel", "value": pm}));
+                        }
+                        ui.end_row();
+
+                        ui.label(RichText::new("Image Model").size(12.0).color(t.text_dim));
+                        let mut im = prefs.image_model.clone();
+                        let r = ui.add(egui::TextEdit::singleline(&mut im).hint_text("google/gemini-2.5-flash-image-preview").desired_width(WIDTH - 175.0));
+                        app.auto.add("aiGen.imageModel", r.rect, "Image Model");
+                        if r.changed() {
+                            let _ = app.session.execute("prefs.set", json!({"key": "ai.imageModel", "value": im}));
+                        }
+                        ui.end_row();
+
                         ui.label(RichText::new("Skills folder").size(12.0).color(t.text_dim));
                         let mut sd = prefs.skills_dir.clone();
-                        let r = ui.add(egui::TextEdit::singleline(&mut sd).hint_text("~/.agents/skills (Remotion, Sculta, Hyperframes, GSAP)").desired_width(WIDTH - 170.0));
+                        let r = ui.add(egui::TextEdit::singleline(&mut sd).hint_text("~/.agents/skills (Remotion, Sculta, Hyperframes, GSAP)").desired_width(WIDTH - 175.0));
                         app.auto.add("aiGen.skillsDir", r.rect, "Skills folder");
                         if r.changed() {
                             let _ = app.session.execute("prefs.set", json!({"key": "ai.skillsDir", "value": sd}));
                         }
                         ui.end_row();
                     });
-                    if prefs.provider == "openrouter" {
-                        ui.add_space(6.0);
-                        field_label(ui, &t, "Quick OpenRouter Model Presets (or type any model ID above)");
+                    ui.add_space(6.0);
+                    let mut auto_route = prefs.auto_route;
+                    if ui.checkbox(&mut auto_route, RichText::new("Smart Auto-Routing: use Free/Fast model for easy edits and Pro Gemini/Video model for complex tasks").size(12.0)).changed() {
+                        let _ = app.session.execute("prefs.set", json!({"key": "ai.autoRoute", "value": auto_route}));
+                    }
+                    ui.add_space(4.0);
+                    field_label(ui, &t, "Pro / Video Gemini Presets (OpenRouter)");
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+                        for (model_id, label) in ai_agent::OPENROUTER_PRO_VIDEO_MODELS {
+                            let selected = prefs.pro_model.trim() == *model_id;
+                            if ui.selectable_label(selected, RichText::new(*label).size(11.5)).clicked() {
+                                let _ = app.session.execute("prefs.set", json!({"key": "ai.proModel", "value": *model_id}));
+                            }
+                        }
+                    });
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        let has_or = !prefs.openrouter_key.trim().is_empty();
+                        let r = primary(ui, &t, "Test OpenRouter API Key", has_or && !busy);
+                        app.auto.add("aiGen.test", r.rect, "Test OpenRouter API Key");
+                        if busy {
+                            ui.spinner();
+                        }
+                        if r.clicked() {
+                            let test_model = if prefs.model.trim().is_empty() { ai::OPENROUTER_FREE_MODEL } else { prefs.model.trim() };
+                            let req = ai::Request {
+                                provider: "openrouter".into(),
+                                key: prefs.openrouter_key.trim().to_string(),
+                                model: test_model.to_string(),
+                                server_url: String::new(),
+                                system: "Reply with the single word OK.".into(),
+                                prompt: "Connection test".into(),
+                                json: false,
+                                image_data_url: None,
+                            };
+                            d.connection_status = None;
+                            d.job = Some((ai::spawn(ctx, req), Want::Test));
+                            d.say("Testing OpenRouter API key…", false);
+                        }
+                        if let Some((ok, msg)) = &d.connection_status {
+                            let col = if *ok { Color32::from_rgb(76, 195, 138) } else { t.danger };
+                            ui.label(RichText::new(msg).size(12.0).strong().color(col));
+                        }
+                    });
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Local Mac AI Subscription CLIs (Antigravity, Claude, Gemini, Codex)").size(12.5).strong().color(t.text));
+                        if secondary(ui, "Scan Mac", true).clicked() {
+                            d.detected_clis = Some(ai_agent::scan_local_clis());
+                            let n = d.detected_clis.as_ref().map_or(0, Vec::len);
+                            d.say(format!("Scanned laptop: found {n} local AI CLI subscription(s)."), false);
+                        }
+                    });
+                    ui.add_space(4.0);
+                    if clis.is_empty() {
+                        ui.label(RichText::new("No local AI CLIs found in PATH (agy, claude, gemini, codex). Using OpenRouter API.").size(11.5).color(t.text_dim));
+                    } else {
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
-                            for (model_id, label) in ai_agent::OPENROUTER_MODELS {
-                                let selected = prefs.model.trim() == *model_id || (prefs.model.trim().is_empty() && *model_id == ai::OPENROUTER_FREE_MODEL);
-                                if ui.selectable_label(selected, RichText::new(*label).size(11.5)).clicked() {
-                                    let _ = app.session.execute("prefs.set", json!({"key": "ai.model", "value": *model_id}));
+                            if ui.selectable_label(prefs.cli_bridge == "openrouter", RichText::new("OpenRouter API").size(11.5)).clicked() {
+                                let _ = app.session.execute("prefs.set", json!({"key": "ai.cliBridge", "value": "openrouter"}));
+                            }
+                            if ui.selectable_label(prefs.cli_bridge == "auto", RichText::new("Auto (OpenRouter / Local CLI)").size(11.5)).clicked() {
+                                let _ = app.session.execute("prefs.set", json!({"key": "ai.cliBridge", "value": "auto"}));
+                            }
+                            for cli in &clis {
+                                let sel = prefs.cli_bridge == cli.id;
+                                if ui.selectable_label(sel, RichText::new(format!("✓ {}", cli.label)).size(11.5)).clicked() {
+                                    let _ = app.session.execute("prefs.set", json!({"key": "ai.cliBridge", "value": cli.id}));
                                 }
                             }
                         });
                     }
-                    ui.add_space(GAP);
-                    ui.horizontal(|ui| {
-                        let r = secondary(ui, tl!("Test Connection"), keyed && !busy);
-                        app.auto.add("aiGen.test", r.rect, "Test Connection");
-                        if busy {
-                            ui.spinner();
-                        }
-                        if r.clicked()
-                            && let Ok(req) = ai::Request::from_prefs(&prefs, "Reply with the single word OK.", "Connection test", false)
-                        {
-                            d.job = Some((ai::spawn(ctx, req), Want::Test));
-                            d.say(tl!("Contacting the provider…"), false);
-                        }
-                    });
                 }
             }
 
@@ -1416,6 +1575,174 @@ pub fn show(app: &mut FilmcraftApp, ctx: &egui::Context) -> bool {
 
     ctx.data_mut(|x| x.insert_temp(draft_id, d));
     if !open {
+        app.dialog = None;
+    }
+    open
+}
+
+/// Floating `Cmd+Shift+B` Quick AI Edit command bar over the editor.
+pub fn show_quick_bar(app: &mut FilmcraftApp, ctx: &egui::Context) -> bool {
+    let draft_id = egui::Id::unique("ai-generation-draft");
+    let mut d: Draft = ctx.data(|x| x.get_temp(draft_id)).unwrap_or_default();
+    if d.detected_clis.is_none() {
+        d.detected_clis = Some(ai_agent::scan_local_clis());
+    }
+    let clis = d.detected_clis.clone().unwrap_or_default();
+    let prefs = app.session.prefs.ai.clone();
+    let keyed = ai_agent::any_backend_ready(&prefs, &clis);
+    let mut open = true;
+    let t = app.tokens;
+
+    if let Some((job, want)) = d.job.clone()
+        && let Some(answer) = job.poll()
+    {
+        d.job = None;
+        match (want, answer) {
+            (Want::Edit { prompt, retries, route }, Ok(text)) => {
+                d.last_route = route;
+                match execute_agent_plan(app, ctx, &mut d, &text, &prompt, retries) {
+                    Ok(msg) => d.say(msg, false),
+                    Err(e) => d.say(e, true),
+                }
+            }
+            (Want::Image(prompt), Ok(img_path)) => match place_imported_video(app, &img_path, &prompt) {
+                Ok(msg) => d.say(msg, false),
+                Err(e) => d.say(e, true),
+            },
+            (Want::Transcribe, Ok(payload)) => match ai_agent::apply_ai_transcription(app, &payload) {
+                Ok(msg) => d.say(msg, false),
+                Err(e) => d.say(e, true),
+            },
+            (Want::Skill(skill), Ok(payload)) => {
+                let prompt_txt = serde_json::from_str::<Value>(&payload)
+                    .ok()
+                    .and_then(|v| v.get("prompt").and_then(Value::as_str).map(str::to_string))
+                    .unwrap_or_else(|| skill.to_string());
+                let title_text = offline_text(&prompt_txt, "title");
+                match place_title(app, "title", &title_text).and_then(|_| animate_clip(app, "bounce")) {
+                    Ok(_) => d.say(format!("Built {skill} animated graphic: {title_text}"), false),
+                    Err(e) => d.say(e, true),
+                }
+            }
+            (_, Err(e)) => d.say(e, true),
+            _ => {}
+        }
+    }
+    let busy = d.job.is_some();
+    if busy {
+        ctx.request_repaint_after(std::time::Duration::from_millis(80));
+    }
+
+    let screen = ctx.content_rect();
+    egui::Window::new("✨ Quick AI Edit (Cmd+Shift+B)")
+        .id(egui::Id::unique("NephClip Quick AI Bar"))
+        .collapsible(false)
+        .resizable(false)
+        .title_bar(true)
+        .pivot(Align2::CENTER_TOP)
+        .default_pos(pos2(screen.center().x, screen.min.y + 72.0))
+        .show(ctx, |ui| {
+            ui.set_width(560.0);
+            ui.spacing_mut().item_spacing.y = 8.0;
+
+            ui.horizontal(|ui| {
+                let input = ui.add(
+                    egui::TextEdit::singleline(&mut d.edit_prompt)
+                        .hint_text("Tell AI what to do: cut here, fix sound, color grade, create image, cut silences…")
+                        .desired_width(440.0),
+                );
+                if input.gained_focus() || !ui.ctx().memory(|m| m.focused().is_some()) {
+                    input.request_focus();
+                }
+                let enter = input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                let run_clicked = primary(ui, &t, "Run", !busy && !d.edit_prompt.trim().is_empty()).clicked();
+                if (enter || run_clicked) && !busy && !d.edit_prompt.trim().is_empty() {
+                    if keyed {
+                        let user_text = d.edit_prompt.trim().to_string();
+                        d.agent_log.push(AgentLogEntry { role: "user", text: user_text.clone() });
+                        match ai_agent::spawn_routed_agent_request(app, ctx, &prefs, &clis, d.skill_mode, &user_text, None) {
+                            Ok((job, route)) => {
+                                d.last_route = route.clone();
+                                d.job = Some((job, Want::Edit { prompt: user_text, retries: 0, route: route.clone() }));
+                                d.say(format!("Running ({route})…"), false);
+                            }
+                            Err(e) => d.say(e, true),
+                        }
+                    } else {
+                        d.say("Add your OpenRouter API key in Settings ▸ AI Agent & OpenRouter (or install Claude/Gemini/Antigravity CLI).", true);
+                    }
+                }
+            });
+
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+                if ui.button(RichText::new("🔊 Fix Sound").size(11.5)).clicked() && !busy {
+                    match ai_agent::apply_fix_audio(app, "voice_clean", -3.0) {
+                        Ok(msg) => d.say(msg, false),
+                        Err(e) => d.say(e, true),
+                    }
+                }
+                if ui.button(RichText::new("✂️ Cut Silences").size(11.5)).clicked() && !busy {
+                    match ai_agent::apply_cut_silences(app, 0.75) {
+                        Ok(msg) => d.say(msg, false),
+                        Err(e) if e == "NEEDS_TRANSCRIPT" => match trigger_transcription(app, ctx, &mut d, false) {
+                            Ok(msg) => d.say(msg, false),
+                            Err(e2) => d.say(e2, true),
+                        },
+                        Err(e) => d.say(e, true),
+                    }
+                }
+                if ui.button(RichText::new("🎙 Transcribe").size(11.5)).clicked() && !busy {
+                    match trigger_transcription(app, ctx, &mut d, true) {
+                        Ok(msg) => d.say(msg, false),
+                        Err(e) => d.say(e, true),
+                    }
+                }
+                if ui.button(RichText::new("🖼 Create Image").size(11.5)).clicked() && !busy {
+                    let p = if d.edit_prompt.trim().is_empty() { "Cinematic title backdrop, 4k" } else { d.edit_prompt.trim() };
+                    match ai_agent::spawn_image_generation(ctx, &prefs, p.into()) {
+                        Ok(job) => {
+                            d.job = Some((job, Want::Image(p.into())));
+                            d.say("Generating AI image…", false);
+                        }
+                        Err(e) => d.say(e, true),
+                    }
+                }
+                if ui.button(RichText::new("↩ Undo").size(11.5)).clicked() && !busy {
+                    match app.session.execute("edit.undo", json!({})) {
+                        Ok(_) => d.say("Undid last AI edit.", false),
+                        Err(e) => d.say(e.to_string(), true),
+                    }
+                }
+                if ui.button(RichText::new("⚙ Full AI Panel").size(11.5)).clicked() {
+                    app.dialog = Some(crate::Dialog::AiGeneration);
+                    ctx.data_mut(|x| x.insert_temp(draft_id, d.clone()));
+                    return;
+                }
+            });
+
+            if busy || !d.status.is_empty() || !d.last_route.is_empty() {
+                ui.horizontal(|ui| {
+                    if busy {
+                        ui.spinner();
+                    }
+                    if !d.last_route.is_empty() {
+                        ui.label(RichText::new(&d.last_route).size(11.0).color(t.accent));
+                    }
+                    if !d.status.is_empty() {
+                        let col = if d.failed { t.danger } else { t.text_dim };
+                        ui.add(egui::Label::new(RichText::new(&d.status).size(11.5).color(col)).wrap());
+                    }
+                });
+            }
+
+            if crate::widgets::escape_closes(ctx) {
+                open = false;
+            }
+        });
+
+    ctx.data_mut(|x| x.insert_temp(draft_id, d));
+    if !open && app.dialog == Some(crate::Dialog::AiQuickEdit) {
         app.dialog = None;
     }
     open

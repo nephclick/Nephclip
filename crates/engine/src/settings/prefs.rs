@@ -444,10 +444,18 @@ pub struct AiPrefs {
     pub server_url: String,
     /// Custom Server API Key
     pub server_key: String,
-    /// Preferred AI Provider: "openrouter", "google", "openai", "claude", "custom"
+    /// Preferred AI Provider (defaults to "openrouter").
     pub provider: String,
-    /// Model id sent to the provider; blank uses the provider's default.
+    /// Fast/free OpenRouter model id used for simple tasks (blank = "openrouter/free").
     pub model: String,
+    /// Pro / video-capable OpenRouter model id used for complex tasks (blank = "google/gemini-2.5-pro").
+    pub pro_model: String,
+    /// OpenRouter image-generation model id (blank = "google/gemini-2.5-flash-image-preview").
+    pub image_model: String,
+    /// Automatically route easy edits to the free/fast model and complex/video edits to the pro model.
+    pub auto_route: bool,
+    /// Execution backend: "openrouter" | "auto" | "agy" | "claude" | "gemini" | "codex".
+    pub cli_bridge: String,
     /// Folder containing agent skills (Remotion, Sculta, Hyperframes, GSAP); blank uses ~/.agents/skills.
     pub skills_dir: String,
 }
@@ -462,7 +470,11 @@ impl Default for AiPrefs {
             server_url: String::new(),
             server_key: String::new(),
             provider: "openrouter".into(),
-            model: String::new(),
+            model: "openrouter/free".into(),
+            pro_model: "google/gemini-2.5-pro".into(),
+            image_model: "google/gemini-2.5-flash-image-preview".into(),
+            auto_route: true,
+            cli_bridge: "auto".into(),
             skills_dir: String::new(),
         }
     }

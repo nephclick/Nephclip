@@ -135,6 +135,8 @@ pub enum Dialog {
     ClipMismatch,
     /// AI Generation dialog (NephClip AI: Text, Graphics, Video).
     AiGeneration,
+    /// Floating Cmd+Shift+B Quick AI Edit command bar.
+    AiQuickEdit,
 }
 
 #[derive(Default)]

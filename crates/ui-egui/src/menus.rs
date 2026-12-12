@@ -175,6 +175,7 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     uic!("app.settings.trim", "Trim…", ["Edit", "Preferences"], None),
     uic!("app.settings.ai", "AI Generation…", ["Edit", "Preferences"], None),
     uic!("ai.generateDialog", "AI Generation…", ["Graphics and Titles"], Some("Cmd+Alt+A")),
+    uic!("ai.quickEdit", "Quick AI Edit…", ["Edit"], Some("Cmd+Shift+B")),
 ];
 
 pub fn panel_command_id(p: PanelKind) -> String {
@@ -522,6 +523,10 @@ pub fn invoke_command(app: &mut FilmcraftApp, ctx: &egui::Context, id: &str, mut
         }
         "ai.generateDialog" => {
             app.dialog = Some(crate::Dialog::AiGeneration);
+            return Ok(Value::Null);
+        }
+        "ai.quickEdit" => {
+            app.dialog = if app.dialog == Some(crate::Dialog::AiQuickEdit) { None } else { Some(crate::Dialog::AiQuickEdit) };
             return Ok(Value::Null);
         }
         id if crate::links::url_for(id).is_some() => {

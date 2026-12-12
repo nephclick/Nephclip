@@ -345,14 +345,32 @@ fn hover_cursor(app: &mut FilmcraftApp, ui: &mut egui::Ui, seq: &Sequence, layou
         if let Grab::Edge { track, clip, edge, kind } = g {
             crate::panels::trim_monitor::paint_hover_bracket(ui.painter(), seq, layout, track, clip, edge, kind);
         }
-        // razor preview line
-        if tool == Tool::Razor
-            && let Grab::Other(Hit::Clip { track, .. }) = g
-            && let Some(row) = layout.rows.iter().find(|r| r.track == track)
-        {
-            let t = snap(app, seq, layout, rate.snap_nearest(layout.tick_at(p.x)), &[]);
-            let x = layout.x_of(t);
-            ui.painter().line_segment([pos2(x, row.rect.min.y), pos2(x, row.rect.max.y)], Stroke::new(1.0, Color32::WHITE));
+        // razor preview line with full timeline snapping guide (clip edges, playhead, markers)
+        if tool == Tool::Razor {
+            let raw = rate.snap_nearest(layout.tick_at(p.x));
+            let snapped = snap(app, seq, layout, raw, &[]);
+            let x = layout.x_of(snapped);
+            let did_snap = snapped != raw;
+            if did_snap {
+                // Full-height snap guide across all tracks so razor snapping is unmistakable
+                let y0 = layout.rows.first().map_or(layout.body.min.y, |r| r.rect.min.y);
+                let y1 = layout.rows.last().map_or(layout.body.max.y, |r| r.rect.max.y);
+                ui.painter().line_segment([pos2(x, y0), pos2(x, y1)], Stroke::new(1.5, app.tokens.accent));
+            }
+            let target_track = match g {
+                Grab::Other(Hit::Clip { track, .. }) | Grab::Edge { track, .. } => Some(track),
+                _ => None,
+            };
+            if mods.shift {
+                let y0 = layout.rows.first().map_or(layout.body.min.y, |r| r.rect.min.y);
+                let y1 = layout.rows.last().map_or(layout.body.max.y, |r| r.rect.max.y);
+                ui.painter().line_segment([pos2(x, y0), pos2(x, y1)], Stroke::new(1.5, Color32::WHITE));
+            } else if let Some(track) = target_track
+                && let Some(row) = layout.rows.iter().find(|r| r.track == track)
+            {
+                let col = if did_snap { app.tokens.accent } else { Color32::WHITE };
+                ui.painter().line_segment([pos2(x, row.rect.min.y), pos2(x, row.rect.max.y)], Stroke::new(1.5, col));
+            }
         }
     }
 }
@@ -439,7 +457,7 @@ fn start_drag(
             }
             None
         }
-        (Tool::Razor, Grab::Other(Hit::Clip { clip, .. })) => {
+        (Tool::Razor, Grab::Other(Hit::Clip { clip, .. }) | Grab::Edge { clip, .. }) => {
             if resp.clicked() || resp.drag_started() {
                 let tt = snap(app, seq, layout, rate.snap_nearest(t), &[]);
                 let r = if mods.shift {
@@ -448,6 +466,15 @@ fn start_drag(
                     app.session.execute("timeline.razor", json!({"time": tt.0, "clip": clip.0}))
                 };
                 if let Err(e) = r {
+                    app.ui.status = e.to_string();
+                }
+            }
+            None
+        }
+        (Tool::Razor, Grab::Other(Hit::Empty { .. })) if mods.shift => {
+            if resp.clicked() || resp.drag_started() {
+                let tt = snap(app, seq, layout, rate.snap_nearest(t), &[]);
+                if let Err(e) = app.session.execute("timeline.razor", json!({"time": tt.0})) {
                     app.ui.status = e.to_string();
                 }
             }

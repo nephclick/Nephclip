@@ -179,6 +179,7 @@ pub fn show(app: &mut FilmcraftApp, ctx: &egui::Context, d: Dialog) -> Option<bo
         Dialog::Recovery => Some(show_recovery(app, ctx)),
         Dialog::RevertConfirm => Some(show_revert(app, ctx)),
         Dialog::AiGeneration => Some(crate::panels::ai_generation::show(app, ctx)),
+        Dialog::AiQuickEdit => Some(crate::panels::ai_generation::show_quick_bar(app, ctx)),
         _ => None,
     }
 }

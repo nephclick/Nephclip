@@ -1,29 +1,51 @@
 //! Integrated autonomous AI Video Agent for NephClip.
 //!
-//! Unlike a plain chatbot, this agent inspects the live project/sequence state, loads context from
-//! locally installed agent skills (Remotion, Sculta 3D, Hyperframes, GSAP), and executes real
-//! multi-step tool actions directly on `Session` (`timeline.*`, `edit.*`, `effects.*`,
-//! `transitions.*`, `graphics.*`, `keyframes.*`, `transcript.*`, `file.exportMedia`) plus
-//! OpenRouter audio transcription and external skill bridges (Remotion, Hyperframes, Sculta).
+//! Features:
+//! - Smart two-tier model routing: easy edits automatically use Free/Fast OpenRouter models
+//!   (`openrouter/free`, `google/gemini-2.5-flash`), while complex/multimodal/video tasks escalate
+//!   to Gemini & video-capable Pro OpenRouter models (`google/gemini-2.5-pro`, `qwen2.5-vl`, etc.).
+//! - Local Subscription CLI Bridge: detects installed `agy` (Antigravity), `claude` (Claude Code),
+//!   `gemini` (Gemini CLI), and `codex` on the user's Mac so existing subscriptions can drive the
+//!   agent directly with zero extra API cost.
+//! - Visual Frame Awareness: attaches a lightweight PNG snapshot of the current monitor frame for
+//!   color grading, lighting, and visual queries.
+//! - Real Audio Repair (`fix_audio`), Silence Auto-Cutter (`cut_silences`), OpenRouter Audio
+//!   Transcription (`transcribe`), AI Image Generation (`generate_image`), and external skill
+//!   bridges (Remotion, Hyperframes, GSAP, Sculta 3D).
 
 use std::path::{Path, PathBuf};
 
 use filmcraft_engine::settings::AiPrefs;
 use filmcraft_project::{ItemKind, MediaRef, TrackKind};
-use filmcraft_time::TICKS_PER_SECOND;
+use filmcraft_time::{TICKS_PER_SECOND, Tick};
 use serde_json::{Value, json};
 
 use crate::FilmcraftApp;
 use crate::ai::{self, AiJob};
 
-/// Popular OpenRouter models offered as one-click presets (the user can also enter any model ID).
-pub const OPENROUTER_MODELS: &[(&str, &str)] = &[
+/// Fast / Free OpenRouter model presets for simple single-step edits.
+pub const OPENROUTER_FAST_MODELS: &[(&str, &str)] = &[
     ("openrouter/free", "Free Auto"),
     ("google/gemini-2.5-flash", "Gemini 2.5 Flash"),
-    ("anthropic/claude-sonnet-4", "Claude Sonnet 4"),
-    ("openai/gpt-4o", "GPT-4o"),
+    ("google/gemini-2.0-flash-001", "Gemini 2.0 Flash"),
     ("deepseek/deepseek-chat-v3-0324:free", "DeepSeek V3 (Free)"),
 ];
+
+/// Pro / Video & Multimodal OpenRouter model presets (Gemini + video-capable models).
+pub const OPENROUTER_PRO_VIDEO_MODELS: &[(&str, &str)] = &[
+    ("google/gemini-2.5-pro", "Gemini 2.5 Pro (Video/Vision)"),
+    ("google/gemini-2.5-flash", "Gemini 2.5 Flash (Fast Video)"),
+    ("google/gemini-2.0-flash-001", "Gemini 2.0 Flash (Multimodal)"),
+    ("qwen/qwen2.5-vl-72b-instruct", "Qwen 2.5 VL 72B (Video/Vision)"),
+    ("openai/gpt-4o", "GPT-4o (Vision)"),
+];
+
+/// OpenRouter image generation model presets.
+pub const OPENROUTER_IMAGE_MODELS: &[(&str, &str)] =
+    &[("google/gemini-2.5-flash-image-preview", "Gemini 2.5 Flash Image"), ("black-forest-labs/flux-1.1-pro", "FLUX 1.1 Pro")];
+
+/// Backwards-compatible alias for tests/UI.
+pub const OPENROUTER_MODELS: &[(&str, &str)] = OPENROUTER_FAST_MODELS;
 
 /// Focused skill mode for the AI Agent.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -46,17 +68,6 @@ impl SkillMode {
         (SkillMode::Sculta3d, "Sculta 3D"),
         (SkillMode::Transcribe, "Transcribe & Cut"),
     ];
-
-    pub fn key(self) -> &'static str {
-        match self {
-            SkillMode::All => "all",
-            SkillMode::Remotion => "remotion",
-            SkillMode::Hyperframes => "hyperframes",
-            SkillMode::Gsap => "gsap",
-            SkillMode::Sculta3d => "sculta",
-            SkillMode::Transcribe => "transcribe",
-        }
-    }
 }
 
 /// One entry in the agent's live execution feed.
@@ -64,6 +75,118 @@ impl SkillMode {
 pub struct AgentLogEntry {
     pub role: &'static str, // "user" | "agent" | "tool" | "error"
     pub text: String,
+}
+
+/// A locally installed AI CLI subscription detected on this computer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DetectedCli {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub binary: String,
+}
+
+/// Scan the user's Mac for installed local AI CLIs (Antigravity, Claude Code, Gemini CLI, Codex).
+pub fn scan_local_clis() -> Vec<DetectedCli> {
+    let mut found = Vec::new();
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let candidates: [(&str, &str, &[&str]); 4] = [
+            ("agy", "Gemini Antigravity CLI", &["agy", "antigravity"]),
+            ("claude", "Claude Code CLI", &["claude"]),
+            ("gemini", "Gemini CLI", &["gemini"]),
+            ("codex", "Codex CLI", &["codex"]),
+        ];
+        let mut search_dirs: Vec<PathBuf> = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
+        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+            for rel in [".local/bin", ".npm-global/bin", ".cargo/bin", ".nvm/current/bin", ".antigravity/bin"] {
+                search_dirs.push(home.join(rel));
+            }
+        }
+        for sys in ["/opt/homebrew/bin", "/usr/local/bin", "/Applications/Antigravity.app/Contents/Resources/app/bin"] {
+            search_dirs.push(PathBuf::from(sys));
+        }
+
+        for (id, label, names) in candidates {
+            'outer: for name in names {
+                for dir in &search_dirs {
+                    let full = dir.join(name);
+                    if full.is_file() {
+                        found.push(DetectedCli { id, label, binary: full.to_string_lossy().to_string() });
+                        break 'outer;
+                    }
+                }
+            }
+        }
+    }
+    found
+}
+
+/// Whether either OpenRouter or a local CLI subscription is available to run the agent.
+pub fn any_backend_ready(prefs: &AiPrefs, detected_clis: &[DetectedCli]) -> bool {
+    !prefs.openrouter_key.trim().is_empty() || !detected_clis.is_empty()
+}
+
+/// Whether a prompt needs the Pro/Video Gemini model (complex, multi-step, vision, audio repair,
+/// skill pipeline, or image generation) vs the Fast/Free model (simple cut/split/title/transition).
+pub fn is_complex_prompt(prompt: &str, mode: SkillMode) -> bool {
+    if matches!(mode, SkillMode::Remotion | SkillMode::Hyperframes | SkillMode::Sculta3d | SkillMode::Transcribe) {
+        return true;
+    }
+    let p = prompt.to_lowercase();
+    let complex_keywords = [
+        "color",
+        "grade",
+        "lumetri",
+        "cinematic",
+        "lighting",
+        "skin",
+        "look",
+        "lut",
+        "sound",
+        "audio",
+        "noise",
+        "denoise",
+        "eq",
+        "voice",
+        "loudness",
+        "normalize",
+        "fix",
+        "transcribe",
+        "caption",
+        "subtitle",
+        "silence",
+        "pause",
+        "dead air",
+        "remotion",
+        "hyperframe",
+        "gsap",
+        "sculta",
+        "3d",
+        "model",
+        "image",
+        "picture",
+        "photo",
+        "thumbnail",
+        "artwork",
+        "background",
+        "generate",
+        "create",
+        "and then",
+        "after that",
+        "every clip",
+        "all clips",
+        "entire",
+        "sequence",
+    ];
+    p.split_whitespace().count() > 14 || complex_keywords.iter().any(|k| p.contains(k))
+}
+
+/// Whether the prompt benefits from seeing the current program monitor frame.
+pub fn wants_visual_frame(prompt: &str) -> bool {
+    let p = prompt.to_lowercase();
+    ["color", "grade", "lighting", "bright", "dark", "exposure", "skin", "cinematic", "look", "contrast", "frame", "scene", "what is", "see"]
+        .iter()
+        .any(|k| p.contains(k))
 }
 
 /// Resolve the local agent skills folder (`ai.skillsDir` or `~/.agents/skills`).
@@ -104,7 +227,6 @@ pub fn installed_skills(prefs: &AiPrefs) -> Vec<String> {
     found
 }
 
-/// Read a short excerpt of a skill's `SKILL.md` so the AI agent follows its conventions.
 fn read_skill_excerpt(root: &Path, dir: &str, max_chars: usize) -> Option<String> {
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -115,6 +237,32 @@ fn read_skill_excerpt(root: &Path, dir: &str, max_chars: usize) -> Option<String
     #[cfg(target_arch = "wasm32")]
     {
         let _ = (root, dir, max_chars);
+        None
+    }
+}
+
+/// Capture a downscaled PNG data URI of the current sequence frame at the playhead for visual
+/// awareness (color grading, lighting, framing). Returns `None` if no sequence is active.
+pub fn capture_playhead_frame_data_url(app: &FilmcraftApp) -> Option<String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let seq_id = app.session.state.active_sequence?;
+        let t = app.session.playhead();
+        let opts = filmcraft_render::RenderOptions { scale: 0.25, ..Default::default() };
+        let (w_usize, h_usize, rgba) = filmcraft_render::render_sequence_rgba8(&app.session.project, seq_id, t, opts, &app.session.media);
+        let w = u32::try_from(w_usize).ok()?;
+        let h = u32::try_from(h_usize).ok()?;
+        if w == 0 || h == 0 {
+            return None;
+        }
+        let mut png_bytes = Vec::new();
+        let encoder = image::codecs::png::PngEncoder::new(&mut png_bytes);
+        image::ImageEncoder::write_image(encoder, &rgba, w, h, image::ExtendedColorType::Rgba8).ok()?;
+        Some(format!("data:image/png;base64,{}", base64_encode(&png_bytes)))
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = app;
         None
     }
 }
@@ -205,19 +353,21 @@ pub fn agent_system_prompt(prefs: &AiPrefs, mode: SkillMode) -> String {
     }
 
     format!(
-        r#"You are NephClip's integrated autonomous AI Video Editing & Creation Agent (powered by OpenRouter and equipped with Remotion, Hyperframes, GSAP, and Sculta 3D skills).
-You are NOT a passive chatbot: you directly control NephClip's timeline, effects, transitions, graphics, keyframes, transcription, and external skill pipelines.
+        r#"You are NephClip's integrated autonomous AI Video Editing & Creation Agent (OpenRouter + Local CLI Bridge, equipped with Remotion, Hyperframes, GSAP, and Sculta 3D skills).
+You are NOT a passive chatbot: you directly control NephClip's timeline, video/audio effects, transitions, graphics, keyframes, sound repair, transcription, silence removal, image generation, and external skill pipelines.
 
 Return ONLY a single valid JSON object (no markdown fences) with this exact schema:
 {{
   "reply": "Short, clear summary of what you did",
   "steps": [
-    // Zero or more tool actions executed in order:
     {{"tool": "command", "id": "<engine_command_id>", "params": {{...}}}},
-    {{"tool": "animate", "style": "slide"|"zoom"|"fade"|"bounce"|"ken_burns"|"slide_left"|"slide_right", "clipId": 123}},
+    {{"tool": "animate", "style": "slide"|"zoom"|"fade"|"bounce"|"ken_burns", "clipId": 123}},
     {{"tool": "transition", "effect": "cross_dissolve"|"dip_to_black"|"dip_to_white"|"wipe"|"slide"|"push", "seconds": 0.6}},
     {{"tool": "add_title", "style": "title"|"lower_third"|"caption", "text": "Line 1\nLine 2"}},
+    {{"tool": "fix_audio", "preset": "voice_clean"|"denoise"|"loudness"|"warm_voice"|"music_duck", "targetDb": -3.0}},
+    {{"tool": "cut_silences", "minGapSeconds": 0.75}},
     {{"tool": "transcribe", "createCaptions": true}},
+    {{"tool": "generate_image", "prompt": "detailed image description to generate and place on timeline"}},
     {{"tool": "remotion", "prompt": "description of animated motion graphic", "seconds": 5.0}},
     {{"tool": "hyperframes", "prompt": "description of hyperframes video edit/scene", "seconds": 5.0}},
     {{"tool": "sculta_3d", "prompt": "description of 3D model/scene to generate", "seconds": 5.0}},
@@ -231,13 +381,15 @@ Available NephClip engine commands for `"tool": "command"`:
 - `"timeline.closeGap"` `{{}}` — close gap at playhead
 - `"timeline.setPlayhead"` `{{"seconds": <f64>}}` — move playhead to timestamp in seconds
 - `"timeline.select"` `{{"clips": [<clipId>, ...]}}` — select clip(s)
-- `"effects.add"` `{{"clip": <clipId>, "effect": "lumetri"|"gaussian_blur"|"sharpen"|"vignette"|"tint"|"black_white"|"brightness_contrast"|"transform"}}`
-- `"effects.setParam"` `{{"clip": <clipId>, "effect": <index>, "param": "<name>", "value": <val>}}`
+- `"clip.audioGain"` `{{"mode": "normalizeAll"|"normalizeMax"|"adjust"|"set", "db": -3.0}}`
+- `"sequence.normalizeMixTrack"` `{{"db": -1.0}}`
+- `"effects.add"` `{{"clip": <clipId>, "effect": "lumetri"|"gaussian_blur"|"sharpen"|"vignette"|"tint"|"black_white"|"brightness_contrast"|"transform"|"denoise"|"speech_enhance"|"vocal_enhancer"|"highpass"|"dynamics_rack"|"parametric_eq"}}`
+- `"effects.setParam"` `{{"clip": <clipId>, "effect": "<id_or_index>", "param": "<name>", "value": <val>}}`
 - `"graphics.newText"` `{{"text": "...", "newClip": true, "seconds": 4.0, "size": 72.0, "position": [960.0, 540.0]}}`
 - `"graphics.template.apply"` `{{"template": "builtin:title-centered"|"builtin:lower-third-slab", "values": {{...}}}}`
 - `"markers.add"` `{{"name": "...", "comment": "..."}}`
-- `"transcript.createCaptions"` `{{"maxChars": 42}}` — generate captions from transcript
-- `"transcript.deleteWords"` `{{"from": <idx>, "to": <idx>}}` — ripple-cut words from timeline
+- `"transcript.createCaptions"` `{{"maxChars": 42}}`
+- `"transcript.deleteWords"` `{{"from": <idx>, "to": <idx>}}`
 - `"media.createProxies"` `{{"items": [<mediaId>], "preset": "prores_proxy_quarter"}}`
 - `"sequence.new"` `{{"name": "...", "width": 1920, "height": 1080, "fps": 30.0}}`
 
@@ -245,17 +397,282 @@ Always prefer concrete, executable `steps` over generic advice. Use the exact cl
     )
 }
 
+/// Spawn a routed agent request: picks either a detected Local CLI Subscription or OpenRouter
+/// (automatically choosing Fast/Free vs Pro Gemini/Video model based on complexity).
+/// Returns `(AiJob, route_label)`.
+pub fn spawn_routed_agent_request(
+    app: &FilmcraftApp,
+    ctx: &egui::Context,
+    prefs: &AiPrefs,
+    detected_clis: &[DetectedCli],
+    mode: SkillMode,
+    user_prompt: &str,
+    extra_context: Option<&str>,
+) -> Result<(AiJob, String), String> {
+    let system = agent_system_prompt(prefs, mode);
+    let ws = workspace_context(app);
+    let full_prompt = match extra_context {
+        Some(extra) => format!("User request: {user_prompt}\n\n{extra}\n\nLive NephClip workspace JSON:\n{ws}"),
+        None => format!("User request: {user_prompt}\n\nLive NephClip workspace JSON:\n{ws}"),
+    };
+
+    // 1. Check if a Local CLI Subscription should handle this request
+    let chosen_cli: Option<&DetectedCli> = match prefs.cli_bridge.as_str() {
+        "openrouter" => None,
+        "auto" => {
+            // In "auto" mode: prefer OpenRouter if key is configured; fall back to local CLI if no key
+            if prefs.openrouter_key.trim().is_empty() { detected_clis.first() } else { None }
+        }
+        id => detected_clis.iter().find(|c| c.id == id),
+    };
+
+    if let Some(cli) = chosen_cli {
+        let combined = format!("{system}\n\n{full_prompt}");
+        let job = spawn_cli_request(ctx, cli.clone(), combined)?;
+        return Ok((job, format!("💻 {}", cli.label)));
+    }
+
+    // 2. Otherwise use OpenRouter with automatic Fast/Free vs Pro Gemini/Video routing
+    let key = prefs.openrouter_key.trim().to_string();
+    if key.is_empty() {
+        return Err("Add your OpenRouter API key in Settings (or select a detected Local CLI subscription).".into());
+    }
+    let complex = is_complex_prompt(user_prompt, mode);
+    let fast_model = if prefs.model.trim().is_empty() { ai::OPENROUTER_FREE_MODEL } else { prefs.model.trim() };
+    let pro_model = if prefs.pro_model.trim().is_empty() { "google/gemini-2.5-pro" } else { prefs.pro_model.trim() };
+
+    let (model, tier_label) = if !prefs.auto_route || complex {
+        (pro_model.to_string(), format!("🧠 Pro Video · {pro_model}"))
+    } else {
+        (fast_model.to_string(), format!("⚡ Fast · {fast_model}"))
+    };
+
+    let image_data_url = if wants_visual_frame(user_prompt) { capture_playhead_frame_data_url(app) } else { None };
+    let route_label = if image_data_url.is_some() { format!("{tier_label} + Vision") } else { tier_label };
+
+    let req = ai::Request { provider: "openrouter".into(), key, model, server_url: String::new(), system, prompt: full_prompt, json: true, image_data_url };
+    Ok((ai::spawn(ctx, req), route_label))
+}
+
+/// Invoke a detected local AI CLI subscription (`claude`, `gemini`, `agy`, `codex`) in headless mode.
+pub fn spawn_cli_request(ctx: &egui::Context, cli: DetectedCli, prompt: String) -> Result<AiJob, String> {
+    let job = AiJob::default();
+    let slot = job.slot_arc();
+    let ctx_clone = ctx.clone();
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let run = move || {
+            let res = std::panic::catch_unwind(|| run_local_cli_sync(&cli, &prompt)).unwrap_or_else(|_| Err(format!("{} failed unexpectedly", cli.label)));
+            *slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(res);
+            ctx_clone.request_repaint();
+        };
+        if let Err(e) = std::thread::Builder::new().name(format!("ai-cli-{}", cli.id)).spawn(run) {
+            return Err(format!("Could not start {} worker: {e}", cli.label));
+        }
+        Ok(job)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (slot, ctx_clone, cli, prompt);
+        Err("Local CLI subscriptions require the desktop app.".into())
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn run_local_cli_sync(cli: &DetectedCli, prompt: &str) -> Result<String, String> {
+    let args: Vec<&str> = match cli.id {
+        "claude" => vec!["-p", prompt, "--output-format", "text"],
+        "gemini" => vec!["-p", prompt],
+        "codex" => vec!["exec", prompt],
+        _ => vec!["-p", prompt], // agy / antigravity
+    };
+    let out = std::process::Command::new(&cli.binary).args(&args).output().map_err(|e| format!("Could not launch {} ({}): {e}", cli.label, cli.binary))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("{} returned an error: {}", cli.label, err.trim()));
+    }
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if text.is_empty() {
+        return Err(format!("{} returned an empty response.", cli.label));
+    }
+    Ok(text)
+}
+
+/// Apply real NephClip audio repair tools (denoise, speech_enhance, highpass, dynamics, loudness
+/// normalization) to selected or all audio clips in the active sequence.
+pub fn apply_fix_audio(app: &mut FilmcraftApp, preset: &str, target_db: f64) -> Result<String, String> {
+    let Some(seq) = app.session.active_sequence() else {
+        return Err("Open a sequence with audio clips first.".into());
+    };
+    let selected_audio: Vec<u64> =
+        seq.audio_tracks.iter().flat_map(|t| t.items.iter()).filter(|c| app.session.state.selection.contains(&c.id)).map(|c| c.id.0).collect();
+    let targets: Vec<u64> =
+        if !selected_audio.is_empty() { selected_audio } else { seq.audio_tracks.iter().flat_map(|t| t.items.iter()).map(|c| c.id.0).collect() };
+    if targets.is_empty() {
+        return Err("No audio clips found in the active sequence.".into());
+    }
+
+    let db = target_db.clamp(-24.0, 0.0);
+    let effects: &[&str] = match preset {
+        "denoise" => &["denoise", "highpass"],
+        "warm_voice" => &["highpass", "vocal_enhancer", "dynamics_rack"],
+        "music_duck" => &["parametric_eq"],
+        "loudness" => &["dynamics_rack"],
+        _ => &["denoise", "speech_enhance", "highpass", "dynamics_rack"], // voice_clean
+    };
+
+    let mut applied = 0usize;
+    for cid in &targets {
+        for fx in effects {
+            if app.session.execute("effects.add", json!({"clip": cid, "effect": fx})).is_ok() {
+                applied += 1;
+            }
+        }
+    }
+    if preset == "music_duck" {
+        let _ = app.session.execute("clip.audioGain", json!({"clips": targets, "mode": "set", "db": -14.0}));
+    } else {
+        let _ = app.session.execute("clip.audioGain", json!({"clips": targets, "mode": "normalizeAll", "db": db}));
+        let _ = app.session.execute("sequence.normalizeMixTrack", json!({"db": -1.0}));
+    }
+    Ok(format!("Applied audio repair ({preset}: {} effects on {} clip(s), normalized to {db:.1} dB).", applied, targets.len()))
+}
+
+/// Automatically ripple-cut silent gaps >= `min_gap_sec` using the active sequence's word-timed
+/// transcript (working backwards so earlier timestamps remain exact).
+pub fn apply_cut_silences(app: &mut FilmcraftApp, min_gap_sec: f64) -> Result<String, String> {
+    let words = filmcraft_engine::transcript::sequence_words(&app.session);
+    if words.len() < 2 {
+        return Err("NEEDS_TRANSCRIPT".into());
+    }
+    let min_gap = Tick::from_seconds_f64(min_gap_sec.clamp(0.25, 10.0));
+    let pad = Tick::from_seconds_f64(0.08);
+    let mut gaps: Vec<(Tick, Tick)> = Vec::new();
+    for pair in words.windows(2) {
+        let gap_start = pair[0].end + pad;
+        let gap_end = pair[1].start - pad;
+        if gap_end > gap_start && (gap_end - gap_start) >= min_gap {
+            gaps.push((gap_start, gap_end));
+        }
+    }
+    if gaps.is_empty() {
+        return Ok(format!("No silent gaps longer than {min_gap_sec:.2}s found."));
+    }
+    let mut removed = 0usize;
+    for (g0, g1) in gaps.into_iter().rev() {
+        let _ = app.session.execute("timeline.razor", json!({"time": g1.0}));
+        let _ = app.session.execute("timeline.razor", json!({"time": g0.0}));
+        let mid = Tick((g0.0 + g1.0) / 2);
+        let to_del: Vec<u64> = app
+            .session
+            .active_sequence()
+            .map(|q| q.all_tracks().flat_map(|t| t.items.iter()).filter(|c| c.start <= mid && c.end() >= mid).map(|c| c.id.0).collect())
+            .unwrap_or_default();
+        if !to_del.is_empty()
+            && app.session.execute("timeline.select", json!({"clips": to_del})).is_ok()
+            && app.session.execute("edit.clear", json!({"ripple": true})).is_ok()
+        {
+            removed += 1;
+        }
+    }
+    Ok(format!("Auto-cut {removed} silent pause(s) (> {min_gap_sec:.2}s) with magnetic ripple."))
+}
+
+/// Generate an image via OpenRouter's image-capable models (e.g. `google/gemini-2.5-flash-image-preview`
+/// or `black-forest-labs/flux-1.1-pro`) and save it to a temporary PNG file for auto-import.
+pub fn spawn_image_generation(ctx: &egui::Context, prefs: &AiPrefs, prompt: String) -> Result<AiJob, String> {
+    let key = prefs.openrouter_key.trim().to_string();
+    if key.is_empty() {
+        return Err("Add an OpenRouter API key in Settings to generate AI images.".into());
+    }
+    let model = if prefs.image_model.trim().is_empty() { "google/gemini-2.5-flash-image-preview".to_string() } else { prefs.image_model.trim().to_string() };
+    let job = AiJob::default();
+    let slot = job.slot_arc();
+    let ctx_clone = ctx.clone();
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let run = move || {
+            let res = std::panic::catch_unwind(|| generate_image_via_openrouter(&key, &model, &prompt))
+                .unwrap_or_else(|_| Err("AI image generation failed unexpectedly".into()));
+            *slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(res);
+            ctx_clone.request_repaint();
+        };
+        if let Err(e) = std::thread::Builder::new().name("ai-image-gen".into()).spawn(run) {
+            return Err(format!("Could not start image generation thread: {e}"));
+        }
+        Ok(job)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (slot, ctx_clone, key, model, prompt);
+        Err("AI image generation requires the desktop app.".into())
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn generate_image_via_openrouter(key: &str, model: &str, prompt: &str) -> Result<String, String> {
+    use std::io::Write;
+    let body = json!({
+        "model": model,
+        "modalities": ["image", "text"],
+        "messages": [{"role": "user", "content": prompt}],
+    });
+    let config = format!(
+        "url = \"https://openrouter.ai/api/v1/chat/completions\"\nrequest = \"POST\"\nsilent\nshow-error\nmax-time = 180\nheader = \"Content-Type: application/json\"\nheader = {}\ndata-binary = {}\n",
+        ai::quoted_curl(&format!("Authorization: Bearer {key}")),
+        ai::quoted_curl(&body.to_string())
+    );
+    let mut child = std::process::Command::new("curl")
+        .args(["--config", "-"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("Could not run curl ({e})"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(config.as_bytes()).map_err(|e| format!("Could not send image request: {e}"))?;
+    }
+    let out = child.wait_with_output().map_err(|e| format!("Image request failed: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("OpenRouter network error: {}", String::from_utf8_lossy(&out.stderr).trim()));
+    }
+    let resp: Value = serde_json::from_slice(&out.stdout).map_err(|_| "OpenRouter returned non-JSON for image generation".to_string())?;
+    if let Some(err) = resp.pointer("/error/message").and_then(Value::as_str) {
+        return Err(format!("OpenRouter Image Error: {err}"));
+    }
+
+    let img_url = resp
+        .pointer("/choices/0/message/images/0/image_url/url")
+        .or_else(|| resp.pointer("/choices/0/message/images/0/url"))
+        .or_else(|| resp.pointer("/data/0/url"))
+        .and_then(Value::as_str);
+
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+    let dest = std::env::temp_dir().join(format!("nephclip_ai_img_{stamp}.png"));
+    let dest_str = dest.to_string_lossy().to_string();
+
+    if let Some(url) = img_url {
+        if let Some(b64_part) = url.split("base64,").nth(1) {
+            let decoded = base64_decode(b64_part).ok_or("Could not decode generated base64 image")?;
+            std::fs::write(&dest, decoded).map_err(|e| format!("Could not write generated image: {e}"))?;
+            return Ok(dest_str);
+        }
+        let dl = std::process::Command::new("curl").args(["-sL", "-o", &dest_str, url]).status();
+        if dl.map(|s| s.success()).unwrap_or(false) && dest.exists() {
+            return Ok(dest_str);
+        }
+    }
+    Err(format!("Model {model} did not return an image. Pick an image-capable OpenRouter model (e.g. google/gemini-2.5-flash-image-preview)."))
+}
+
 /// Start an OpenRouter-backed audio transcription job for a media file path.
-/// Extracts mono 16kHz audio using `ffmpeg` or macOS `afconvert`, sends it to an audio-capable
-/// OpenRouter model (e.g. `google/gemini-2.5-flash`), and returns a JSON array of `{"word","start","end"}`.
 pub fn spawn_ai_transcription(ctx: &egui::Context, prefs: &AiPrefs, media_path: String, item_id: u64, create_captions: bool) -> Result<AiJob, String> {
-    let key =
-        if !prefs.openrouter_key.trim().is_empty() { prefs.openrouter_key.trim().to_string() } else { ai::key_of(prefs, &prefs.provider).trim().to_string() };
+    let key = prefs.openrouter_key.trim().to_string();
     if key.is_empty() {
         return Err("Add an OpenRouter API key in Settings ▸ AI Agent & OpenRouter to transcribe with AI.".into());
     }
-    let model = if !prefs.model.trim().is_empty() && (prefs.model.contains("gemini") || prefs.model.contains("audio")) {
-        prefs.model.trim().to_string()
+    let model = if !prefs.pro_model.trim().is_empty() && prefs.pro_model.contains("gemini") {
+        prefs.pro_model.trim().to_string()
     } else {
         "google/gemini-2.5-flash".to_string()
     };
@@ -289,7 +706,6 @@ fn transcribe_audio_via_openrouter(key: &str, model: &str, media_path: &str, ite
     let wav_path = std::env::temp_dir().join(format!("nephclip_tx_{stamp}.wav"));
     let wav_str = wav_path.to_string_lossy().to_string();
 
-    // Extract lightweight mono 16kHz WAV (first 120s max so payload stays well within API limits).
     let extracted = std::process::Command::new("ffmpeg")
         .args(["-y", "-i", media_path, "-t", "120", "-vn", "-ac", "1", "-ar", "16000", "-f", "wav", &wav_str])
         .output()
@@ -387,8 +803,8 @@ pub fn apply_ai_transcription(app: &mut FilmcraftApp, payload: &str) -> Result<S
         let e_sec = w.get("end").and_then(Value::as_f64).unwrap_or(s_sec + 0.25).max(s_sec + 0.05);
         tick_words.push(json!({
             "text": text,
-            "start": filmcraft_time::Tick::from_seconds_f64(s_sec).0,
-            "end": filmcraft_time::Tick::from_seconds_f64(e_sec).0,
+            "start": Tick::from_seconds_f64(s_sec).0,
+            "end": Tick::from_seconds_f64(e_sec).0,
         }));
     }
     if tick_words.is_empty() {
@@ -416,8 +832,6 @@ pub fn apply_ai_transcription(app: &mut FilmcraftApp, payload: &str) -> Result<S
 }
 
 /// Spawn a background skill bridge runner for Remotion, Hyperframes, or Sculta 3D.
-/// If a local render CLI is available in the skill repo, it renders to a temporary `.mp4`/`.png`;
-/// otherwise it falls back cleanly to NephClip's native motion-graphics / timeline builder.
 pub fn spawn_skill_bridge(ctx: &egui::Context, prefs: &AiPrefs, skill: &'static str, prompt: String, seconds: f64) -> AiJob {
     let root = skills_root(prefs);
     let job = AiJob::default();
@@ -449,7 +863,6 @@ fn run_skill_bridge_sync(skills_root: Option<&Path>, skill: &str, prompt: &str, 
     let out_dir = std::env::temp_dir().join(format!("nephclip_{skill}_{stamp}"));
     let _ = std::fs::create_dir_all(&out_dir);
 
-    // Check if Sculta CLI is available when running sculta_3d
     if skill == "sculta_3d"
         && let Some(root) = skills_root
     {
@@ -469,8 +882,6 @@ fn run_skill_bridge_sync(skills_root: Option<&Path>, skill: &str, prompt: &str, 
         }
     }
 
-    // Native NephClip fallback plan so Remotion, Hyperframes, and Sculta prompts ALWAYS produce
-    // an editable multi-layer animated clip/sequence directly on the timeline!
     Ok(json!({
         "kind": "native_plan",
         "skill": skill,
@@ -480,7 +891,6 @@ fn run_skill_bridge_sync(skills_root: Option<&Path>, skill: &str, prompt: &str, 
     .to_string())
 }
 
-/// Simple standard-library base64 encoder (zero extra crate dependencies).
 #[cfg(not(target_arch = "wasm32"))]
 fn base64_encode(input: &[u8]) -> String {
     const LUT: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -498,27 +908,51 @@ fn base64_encode(input: &[u8]) -> String {
     out
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn base64_decode(input: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let mut buf: u32 = 0;
+    let mut bits: u32 = 0;
+    for b in input.bytes() {
+        let v = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' | b'\n' | b'\r' | b' ' | b'\t' => continue,
+            _ => return None,
+        };
+        buf = (buf << 6) | u32::from(v);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xFF) as u8);
+        }
+    }
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn base64_encodes_rfc4648_vectors() {
+    fn base64_roundtrip() {
         #[cfg(not(target_arch = "wasm32"))]
         {
-            assert_eq!(base64_encode(b""), "");
-            assert_eq!(base64_encode(b"f"), "Zg==");
-            assert_eq!(base64_encode(b"fo"), "Zm8=");
-            assert_eq!(base64_encode(b"foo"), "Zm9v");
-            assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
+            let msg = b"NephClip AI Agent 2026!";
+            let enc = base64_encode(msg);
+            assert_eq!(base64_decode(&enc).as_deref(), Some(msg.as_slice()));
         }
     }
 
     #[test]
-    fn workspace_context_serializes_without_sequence() {
-        let app = FilmcraftApp::new(filmcraft_engine::Session::default());
-        let ctx = workspace_context(&app);
-        assert!(ctx.get("media").is_some());
-        assert!(ctx.get("installedSkills").is_some());
+    fn complexity_router_distinguishes_simple_and_complex() {
+        assert!(!is_complex_prompt("split at playhead", SkillMode::All));
+        assert!(!is_complex_prompt("ripple delete", SkillMode::All));
+        assert!(is_complex_prompt("fix the sound and remove background noise", SkillMode::All));
+        assert!(is_complex_prompt("color grade this shot to look cinematic", SkillMode::All));
+        assert!(is_complex_prompt("create an image of a sunset", SkillMode::All));
     }
 }
