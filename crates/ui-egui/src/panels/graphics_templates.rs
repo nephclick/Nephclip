@@ -599,16 +599,29 @@ pub fn route(app: &mut FilmcraftApp, ctx: &egui::Context, id: &str, params: &Val
     match id {
         "graphics.template.install" if params.get("path").is_none() => {
             let (id, ctx) = (id.to_string(), ctx.clone());
-            Some(app.pick(FileDialog::open_file(tl!("Graphics Template"), &["fcgt", "mogrt"]), move |app, paths| {
-                let Some(path) = paths.into_iter().next() else { return Ok(Value::Null) };
-                let r = app.session.execute(&id, json!({"path": path})).map_err(|e| e.to_string());
-                // The Browse panel's Install… button calls this directly and drops the result
-                // (#611); report a refused file here, so every caller shows why nothing happened.
-                if let Err(e) = &r {
-                    app.ui.status = e.clone();
+            Some(app.pick(FileDialog::open_files(&["fcgt", "mogrt"]), move |app, paths| {
+                if paths.is_empty() {
+                    return Ok(Value::Null);
+                }
+                let mut last = Ok(Value::Null);
+                let mut ok_count = 0usize;
+                for path in paths {
+                    match app.session.execute(&id, json!({"path": path})).map_err(|e| e.to_string()) {
+                        Ok(v) => {
+                            ok_count += 1;
+                            last = Ok(v);
+                        }
+                        Err(e) => {
+                            app.ui.status = e.clone();
+                            last = Err(e);
+                        }
+                    }
+                }
+                if ok_count > 1 {
+                    app.ui.status = format!("Installed {ok_count} graphics templates.");
                 }
                 invalidate(&ctx);
-                r
+                last
             }))
         }
         "graphics.template.export" | "file.exportGraphicsTemplate" if empty => {

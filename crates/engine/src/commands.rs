@@ -2066,6 +2066,12 @@ fn build() -> Vec<CommandSpec> {
         }),
         cmd!("file.open", "Open Project…", ["File"], Some("Cmd+O"), r#"{"path":str}"#, always, |s, p| {
             let path = str_p(p, "path").ok_or_else(|| bad("file.open", "need `path`"))?.to_string();
+            if path.to_ascii_lowercase().ends_with(".prproj") {
+                let bytes = s.services.read_file(&path).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
+                let stem = std::path::Path::new(&path).file_stem().and_then(|n| n.to_str()).filter(|n| !n.is_empty()).unwrap_or("Premiere Project");
+                s.execute("file.newProject", json!({"name": stem}))?;
+                return crate::interchange::import(s, &path, &bytes, filmcraft_interchange::Format::Prproj, None);
+            }
             open_project(s, &path)
         }),
         cmd!("file.recover", "Recover Unsaved Changes…", ["File"], None, r#"{"id":str?}"#, has_recovery, |s, p| recover(s, str_p(p, "id"))),

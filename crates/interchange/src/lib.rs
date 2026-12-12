@@ -39,6 +39,7 @@ pub mod omf;
 #[cfg(test)]
 #[allow(dead_code, reason = "Legacy parser fixtures retained for their regression tests")]
 mod otio;
+pub mod prproj;
 
 mod common;
 mod comp;
@@ -112,6 +113,8 @@ pub enum Format {
     Aaf,
     /// OMF Interchange 2.0 (Bento container).
     Omf,
+    /// Adobe Premiere Pro project (`.prproj`, gzipped or plain XML).
+    Prproj,
 }
 
 impl Format {
@@ -125,6 +128,7 @@ impl Format {
             Format::Otio => "OpenTimelineIO",
             Format::Aaf => "AAF",
             Format::Omf => "OMF",
+            Format::Prproj => "Premiere Pro Project",
         }
     }
 
@@ -137,6 +141,7 @@ impl Format {
             Format::Otio => "otio",
             Format::Aaf => "aaf",
             Format::Omf => "omf",
+            Format::Prproj => "prproj",
         }
     }
 
@@ -150,6 +155,7 @@ impl Format {
             "otio" => Some(Format::Otio),
             "aaf" => Some(Format::Aaf),
             "omf" | "omfi" => Some(Format::Omf),
+            "prproj" => Some(Format::Prproj),
             _ => None,
         }
     }
@@ -157,6 +163,9 @@ impl Format {
 
 /// Sniff the format of a document from its bytes, using the file extension as a hint.
 pub fn detect(bytes: &[u8], extension: Option<&str>) -> Option<Format> {
+    if prproj::sniff(bytes, extension) {
+        return Some(Format::Prproj);
+    }
     if aaf::sniff(bytes) {
         return Some(Format::Aaf);
     }
@@ -326,6 +335,12 @@ pub fn import(bytes: &[u8], format: Format, base_dir: Option<&str>) -> Result<(I
 ///
 /// AAF and OMF documents may embed audio: [`aaf::import`] / [`omf::import`] also return it.
 pub fn import_with(bytes: &[u8], format: Format, opts: &ImportOptions) -> Result<(Imported, Report)> {
+    if format == Format::Prproj {
+        let mut report = Report::default();
+        let mut imported = prproj::import(bytes, opts, &mut report)?;
+        bound_start_timecodes(&mut imported, &mut report);
+        return Ok((imported, report));
+    }
     if matches!(format, Format::Aaf | Format::Omf) {
         let (imported, extracted, mut report) = if format == Format::Aaf { aaf::import(bytes, opts)? } else { omf::import(bytes, opts)? };
         if !extracted.is_empty() {
@@ -340,7 +355,7 @@ pub fn import_with(bytes: &[u8], format: Format, opts: &ImportOptions) -> Result
         Format::Fcp7Xml => timeline_model::import_fcp7(&text, opts, &mut report)?,
         Format::Fcpxml => timeline_model::import_fcpxml(&text, opts, &mut report)?,
         Format::Otio => timeline_model::import_otio(&text, opts, &mut report)?,
-        Format::Aaf | Format::Omf => return Err(Error::Other("AAF / OMF are binary documents".into())),
+        Format::Aaf | Format::Omf | Format::Prproj => return Err(Error::Other("this format is binary or import-only".into())),
     };
     let mut imported = imported;
     bound_start_timecodes(&mut imported, &mut report);
@@ -494,7 +509,7 @@ pub fn export(project: &Project, sequence: ItemId, format: Format, opts: &Export
         Format::Fcp7Xml => timeline_model::export_fcp7(project, sequence, opts, &mut report)?,
         Format::Fcpxml => timeline_model::export_fcpxml(project, sequence, opts, &mut report)?,
         Format::Otio => timeline_model::export_otio(project, sequence, opts, &mut report)?,
-        Format::Aaf | Format::Omf => return Err(Error::Other("AAF / OMF are binary documents".into())),
+        Format::Aaf | Format::Omf | Format::Prproj => return Err(Error::Other("this format is binary or import-only".into())),
     };
     Ok((text.into_bytes(), report))
 }

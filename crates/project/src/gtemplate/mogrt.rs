@@ -27,7 +27,7 @@ const MAX_JSON: usize = 8 * 1024 * 1024;
 /// Most archive entries looked at.
 const MAX_ENTRIES: usize = 65_536;
 /// Most text fields turned into layers.
-const MAX_TEXTS: usize = 6;
+const MAX_TEXTS: usize = 12;
 /// Longest text kept per field (chars).
 const MAX_TEXT_CHARS: usize = 2_000;
 /// JSON walk limits.
