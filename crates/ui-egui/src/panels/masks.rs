@@ -235,6 +235,10 @@ pub fn monitor_overlay(app: &mut FilmcraftApp, ui: &mut egui::Ui, pic: Rect, fra
         pen_overlay(app, ui, pic, frame);
         return;
     }
+    let magic_mode = app.ui.tool == crate::state::Tool::Mask;
+    if magic_mode {
+        magic_mask_overlay(app, ui, pic);
+    }
     let Some(sel) = app.session.state.selected_mask else { return };
     // (the mask stays selected: its handles come back with its clip, #1341)
     if !app.session.state.selection.contains(&sel.clip) {
@@ -986,6 +990,105 @@ pub fn path_value(app: &mut FilmcraftApp, ui: &mut egui::Ui, clip: ClipId, effec
         ui.label(egui::RichText::new(format!("{d}/{n}")).size(10.5).color(t.text_dim));
         ui.ctx().request_repaint();
     }
+}
+
+/// Program Monitor overlay when `Tool::Mask` (Magic Mask Tool) is active:
+/// click any subject/object on the video frame to auto-segment it offline via Apple Vision
+/// (with fast pure-Rust fallback), and control tracking/invert/feather from a floating bar.
+fn magic_mask_overlay(app: &mut FilmcraftApp, ui: &mut egui::Ui, pic: Rect) {
+    let t = app.tokens;
+    let bar_h = 28.0;
+    let bar_rect = Rect::from_min_max(pos2(pic.min.x + 8.0, pic.min.y + 8.0), pos2((pic.max.x - 8.0).max(pic.min.x + 120.0), pic.min.y + 8.0 + bar_h));
+    let click_rect = Rect::from_min_max(pos2(pic.min.x, bar_rect.max.y + 4.0), pic.max);
+
+    // Subtle highlight border indicating Magic Mask click-to-select is armed.
+    ui.painter().rect_stroke(pic, 0.0, Stroke::new(1.5, t.accent.gamma_multiply(0.65)), egui::StrokeKind::Inside);
+
+    // Interactive click-to-select area over the video frame.
+    let resp = ui.interact(click_rect, egui::Id::unique("program-magic-mask-click"), Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+    }
+    if resp.clicked()
+        && let Some(pos) = resp.interact_pointer_pos()
+    {
+        let nx = ((pos.x - pic.min.x) / pic.width().max(1.0)).clamp(0.0, 1.0) as f64;
+        let ny = ((pos.y - pic.min.y) / pic.height().max(1.0)).clamp(0.0, 1.0) as f64;
+        let mode = if app.ui.mask_select_mode == "person" { "person" } else { "object" };
+        match app.session.execute("masks.selectSubject", json!({"x": nx, "y": ny, "mode": mode})) {
+            Ok(v) => {
+                let backend = v.get("backend").and_then(Value::as_str).unwrap_or("Auto Mask");
+                let name = v.get("name").and_then(Value::as_str).unwrap_or("Mask");
+                app.ui.status = format!("Created {name} via {backend} — click Track to follow subject");
+            }
+            Err(e) => app.ui.status = format!("Magic Mask: {e}"),
+        }
+    }
+
+    // Floating quick-control bar at the top of the Program Monitor.
+    ui.painter().rect_filled(bar_rect, 6.0, Color32::from_rgba_unmultiplied(18, 20, 26, 228));
+    ui.painter().rect_stroke(bar_rect, 6.0, Stroke::new(1.0, t.border), egui::StrokeKind::Inside);
+    let mut bui = ui.new_child(egui::UiBuilder::new().max_rect(bar_rect.shrink2(vec2(8.0, 2.0))).layout(egui::Layout::left_to_right(egui::Align::Center)));
+    bui.spacing_mut().item_spacing.x = 6.0;
+
+    bui.label(egui::RichText::new("Magic Mask").size(11.0).strong().color(t.accent));
+    let is_person = app.ui.mask_select_mode == "person";
+    if bui.selectable_label(!is_person, egui::RichText::new("Object").size(11.0)).clicked() {
+        app.ui.mask_select_mode = "object".into();
+    }
+    if bui.selectable_label(is_person, egui::RichText::new("Person").size(11.0)).clicked() {
+        app.ui.mask_select_mode = "person".into();
+    }
+    if bui.small_button("Auto-Select").on_hover_text("Automatically detect the main subject in this frame").clicked() {
+        let mode = if app.ui.mask_select_mode == "person" { "person" } else { "object" };
+        match app.session.execute("masks.selectSubject", json!({"x": 0.5, "y": 0.5, "mode": mode})) {
+            Ok(v) => {
+                let backend = v.get("backend").and_then(Value::as_str).unwrap_or("Auto Mask");
+                app.ui.status = format!("Auto-selected subject via {backend}");
+            }
+            Err(e) => app.ui.status = format!("Magic Mask: {e}"),
+        }
+    }
+
+    if let Some(sel) = app.session.state.selected_mask {
+        bui.separator();
+        let running = app.session.mask_jobs.iter().find(|j| j.target == sel).map(|j| j.job);
+        if let Some(job_id) = running {
+            if bui.small_button("Stop Track").clicked() {
+                let _ = app.session.execute("jobs.cancel", json!({"job": job_id}));
+            }
+        } else {
+            if bui.small_button("Track ▶").on_hover_text("Track selected mask forward").clicked() {
+                let _ = app.session.execute("masks.track", json!({"direction": "forward"}));
+            }
+            if bui.small_button("Track ◀▶").on_hover_text("Track selected mask forward and backward").clicked() {
+                let _ = app.session.execute("masks.track", json!({"direction": "both"}));
+            }
+        }
+        if bui.small_button("Invert").on_hover_text("Toggle inverted mask").clicked() {
+            let cur_inv = app
+                .session
+                .active_sequence()
+                .and_then(|q| q.find_item(sel.clip))
+                .and_then(|(_, it)| it.effects.get(sel.effect))
+                .and_then(|e| e.masks.get(sel.mask))
+                .is_some_and(|m| m.inverted);
+            let _ = app.session.execute("masks.set", json!({"inverted": !cur_inv}));
+        }
+    } else {
+        bui.label(egui::RichText::new("Click any subject on the frame").size(10.5).color(t.text_dim));
+    }
+
+    let badge = if filmcraft_engine::masks::sam2_installed() {
+        "Vision + SAM 2"
+    } else if cfg!(target_os = "macos") {
+        "Apple Vision"
+    } else {
+        "Offline Contour"
+    };
+    bui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        ui.label(egui::RichText::new(badge).size(10.0).color(t.text_dim));
+    });
 }
 
 #[cfg(test)]

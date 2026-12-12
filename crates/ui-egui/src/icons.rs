@@ -20,6 +20,8 @@ pub enum Icon {
     Pen,
     Rectangle,
     Ellipse,
+    /// Magic Mask / Subject Selection tool: a frame with a circular cutout.
+    Mask,
     Hand,
     Zoom,
     Type,
@@ -315,6 +317,10 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             pen.dot(8.0, 9.0, 1.0);
         }
         Rectangle => pen.rect(2.5, 4.0, 13.5, 12.0),
+        Mask => {
+            pen.rect(2.5, 3.0, 13.5, 13.0);
+            pen.circle(8.0, 8.0, 2.8);
+        }
         Ellipse => pen.circle(8.0, 8.0, 5.5),
         Hand => {
             pen.line(&[(5.0, 8.5), (5.0, 4.0), (6.5, 3.2), (7.3, 4.0), (7.3, 7.5)]);
@@ -860,6 +866,7 @@ mod tests {
         Pen,
         Rectangle,
         Ellipse,
+        Mask,
         Hand,
         Zoom,
         Type,

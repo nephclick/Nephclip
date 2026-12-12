@@ -66,6 +66,7 @@ enum Want {
     Skill(&'static str),
     Video(String, f64),
     Performance,
+    Sam2Download,
 }
 
 impl Default for Draft {
@@ -713,6 +714,42 @@ fn execute_agent_plan(app: &mut FilmcraftApp, ctx: &egui::Context, d: &mut Draft
                     other => other,
                 }
             }
+            "select_mask" => {
+                let mut params = json!({
+                    "x": step.get("x").and_then(Value::as_f64).unwrap_or(0.5),
+                    "y": step.get("y").and_then(Value::as_f64).unwrap_or(0.5),
+                    "mode": step.get("mode").and_then(Value::as_str).unwrap_or("object"),
+                    "inverted": step.get("inverted").and_then(Value::as_bool).unwrap_or(false),
+                    "feather": step.get("feather").and_then(Value::as_f64).unwrap_or(6.0),
+                });
+                if let Some(eff) = step.get("effect").and_then(Value::as_str) {
+                    params["effect"] = json!(eff);
+                }
+                if let Some(cid) = step.get("clipId").or_else(|| step.get("clip")).and_then(Value::as_u64) {
+                    params["clip"] = json!(cid);
+                }
+                let auto_track = step.get("track").and_then(Value::as_bool).unwrap_or(false);
+                match app.session.execute("masks.selectSubject", params) {
+                    Ok(v) => {
+                        let backend = v.get("backend").and_then(Value::as_str).unwrap_or("Auto Mask");
+                        let name = v.get("name").and_then(Value::as_str).unwrap_or("Mask");
+                        if auto_track {
+                            let _ = app.session.execute("masks.track", json!({"direction": "both"}));
+                            Ok(format!("Created {name} via {backend} and started mask tracking"))
+                        } else {
+                            Ok(format!("Created {name} via {backend}"))
+                        }
+                    }
+                    Err(e) => Err(e.to_string()),
+                }
+            }
+            "track_mask" => {
+                let dir = step.get("direction").and_then(Value::as_str).unwrap_or("both");
+                app.session
+                    .execute("masks.track", json!({"direction": dir}))
+                    .map(|_| format!("Started tracking selected mask ({dir})"))
+                    .map_err(|e| e.to_string())
+            }
             "transcribe" => {
                 let cap = step.get("createCaptions").and_then(Value::as_bool).unwrap_or(true);
                 trigger_transcription(app, ctx, d, cap)
@@ -931,6 +968,9 @@ pub fn show(app: &mut FilmcraftApp, ctx: &egui::Context) -> bool {
                 let msg = format!("✗ Not connected: {e}");
                 d.connection_status = Some((false, msg.clone()));
                 d.say(msg, true);
+            }
+            (Want::Sam2Download, Ok(msg)) => {
+                d.say(msg, false);
             }
             (_, Err(e)) => d.say(e, true),
         }
@@ -1541,6 +1581,31 @@ pub fn show(app: &mut FilmcraftApp, ctx: &egui::Context) -> bool {
                             }
                         });
                     }
+                    ui.add_space(10.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+                    ui.label(RichText::new("Offline Magic Mask & CoreML SAM 2").size(12.0).strong().color(t.text));
+                    ui.label(
+                        RichText::new("Built-in Apple Vision (Neural Engine) + fast Rust contour fallback work 100% offline with zero downloads. Optionally download CoreML SAM 2 Small (~140 MB, Apache-2.0) for ultra-fine hair & complex edges.")
+                            .size(11.0)
+                            .color(t.text_dim),
+                    );
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        let installed = filmcraft_engine::masks::sam2_installed();
+                        if installed {
+                            ui.label(RichText::new("✓ CoreML SAM 2 Small installed").size(11.5).color(t.accent));
+                            if secondary(ui, "Remove Model", !busy).clicked() {
+                                match ai_agent::remove_sam2_models() {
+                                    Ok(msg) => d.say(msg, false),
+                                    Err(e) => d.say(e, true),
+                                }
+                            }
+                        } else if primary(ui, "Download CoreML SAM 2 (~140 MB)", !busy).clicked() {
+                            d.job = Some((ai_agent::spawn_sam2_download(ctx), Want::Sam2Download));
+                            d.say("Downloading CoreML SAM 2 Small (Apache-2.0) in the background…", false);
+                        }
+                    });
                 }
             }
 
@@ -1680,6 +1745,16 @@ pub fn show_quick_bar(app: &mut FilmcraftApp, ctx: &egui::Context) -> bool {
 
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+                if ui.button(RichText::new("🎭 Mask Subject").size(11.5)).clicked() && !busy {
+                    app.ui.tool = crate::state::Tool::Mask;
+                    match app.session.execute("masks.selectSubject", json!({"x": 0.5, "y": 0.5, "mode": "object"})) {
+                        Ok(v) => {
+                            let backend = v.get("backend").and_then(Value::as_str).unwrap_or("Auto Mask");
+                            d.say(format!("Auto-masked subject via {backend}. Click Track ▶ on the monitor to follow it."), false);
+                        }
+                        Err(e) => d.say(e.to_string(), true),
+                    }
+                }
                 if ui.button(RichText::new("🔊 Fix Sound").size(11.5)).clicked() && !busy {
                     match ai_agent::apply_fix_audio(app, "voice_clean", -3.0) {
                         Ok(msg) => d.say(msg, false),

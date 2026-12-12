@@ -143,6 +143,9 @@ fn main() -> eframe::Result {
     // OS hardware video decoders (VideoToolbox on macOS) in front of our own; Settings ▸ Playback ▸
     // Hardware decoding switches them off. Unsupported streams and failures use our decoders.
     register_hardware_decoders();
+    // macOS Apple Vision offline subject/object segmentation on Apple Neural Engine.
+    #[cfg(target_os = "macos")]
+    filmcraft_engine::masks::register_subject_segmenter(filmcraft_platform::macos_vision::segment_subject);
     // Which graphics backends and adapter the window starts with: `--graphics`, else the saved
     // mode, which moves on after starts that died before their window painted (a driver crash),
     // see graphics.rs.

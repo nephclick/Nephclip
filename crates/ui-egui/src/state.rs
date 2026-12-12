@@ -22,6 +22,7 @@ pub enum Tool {
     Pen,
     Rectangle,
     Ellipse,
+    Mask,
     Hand,
     Zoom,
     Type,
@@ -29,7 +30,7 @@ pub enum Tool {
 }
 
 impl Tool {
-    pub const ALL: [Tool; 17] = [
+    pub const ALL: [Tool; 18] = [
         Tool::Selection,
         Tool::TrackSelectForward,
         Tool::TrackSelectBackward,
@@ -43,6 +44,7 @@ impl Tool {
         Tool::Pen,
         Tool::Rectangle,
         Tool::Ellipse,
+        Tool::Mask,
         Tool::Hand,
         Tool::Zoom,
         Tool::Type,
@@ -63,6 +65,7 @@ impl Tool {
             Tool::Pen => "Pen Tool",
             Tool::Rectangle => "Rectangle Tool",
             Tool::Ellipse => "Ellipse Tool",
+            Tool::Mask => "Magic Mask Tool",
             Tool::Hand => "Hand Tool",
             Tool::Zoom => "Zoom Tool",
             Tool::Type => "Type Tool",
@@ -83,6 +86,7 @@ impl Tool {
             Tool::Slip => "tool.slip",
             Tool::Slide => "tool.slide",
             Tool::Pen => "tool.pen",
+            Tool::Mask => "tool.mask",
             Tool::Rectangle | Tool::Ellipse => return None,
             Tool::Hand => "tool.hand",
             Tool::Zoom => "tool.zoom",
@@ -105,6 +109,7 @@ impl Tool {
             Tool::Pen => Icon::Pen,
             Tool::Rectangle => Icon::Rectangle,
             Tool::Ellipse => Icon::Ellipse,
+            Tool::Mask => Icon::Mask,
             Tool::Hand => Icon::Hand,
             Tool::Zoom => Icon::Zoom,
             Tool::Type | Tool::VerticalType => Icon::Type,
@@ -126,6 +131,7 @@ impl Tool {
             vec![Tool::Razor],
             vec![Tool::Slip, Tool::Slide],
             vec![Tool::Pen, Tool::Rectangle, Tool::Ellipse],
+            vec![Tool::Mask],
             vec![Tool::Hand, Tool::Zoom],
             vec![Tool::Type, Tool::VerticalType],
         ]
@@ -595,6 +601,9 @@ pub struct UiState {
     /// Free-draw (pen) mask being placed on the Program monitor (Effect Controls ▸ pen icon).
     #[serde(default)]
     pub mask_pen: Option<MaskPenDraft>,
+    /// Magic Mask Tool subject selection mode: `"object"` (click any subject) or `"person"`.
+    #[serde(default)]
+    pub mask_select_mode: String,
     /// Effect presets: the preset being renamed / the Save Preset dialog (open when Some).
     #[serde(default)]
     pub save_preset: Option<SavePresetDraft>,
@@ -1065,6 +1074,7 @@ impl Default for UiState {
             make_offline: None,
             color_dialog: None,
             mask_pen: None,
+            mask_select_mode: "object".into(),
             save_preset: None,
             audio_fx_editors: Vec::new(),
             sync_dialog: None,

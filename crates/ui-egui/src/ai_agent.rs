@@ -367,6 +367,8 @@ Return ONLY a single valid JSON object (no markdown fences) with this exact sche
     {{"tool": "add_title", "style": "title"|"lower_third"|"caption", "text": "Line 1\nLine 2"}},
     {{"tool": "fix_audio", "preset": "voice_clean"|"denoise"|"loudness"|"warm_voice"|"music_duck", "targetDb": -3.0}},
     {{"tool": "cut_silences", "minGapSeconds": 0.75}},
+    {{"tool": "select_mask", "mode": "object"|"person", "x": 0.5, "y": 0.5, "effect": "opacity"|"gaussian_blur"|"lumetri", "inverted": false, "feather": 6.0, "track": true|false}},
+    {{"tool": "track_mask", "direction": "forward"|"backward"|"both"}},
     {{"tool": "transcribe", "createCaptions": true}},
     {{"tool": "generate_image", "prompt": "detailed image description to generate and place on timeline"}},
     {{"tool": "remotion", "prompt": "description of animated motion graphic", "seconds": 5.0}},
@@ -386,6 +388,8 @@ Available NephClip engine commands for `"tool": "command"`:
 - `"sequence.normalizeMixTrack"` `{{"db": -1.0}}`
 - `"effects.add"` `{{"clip": <clipId>, "effect": "lumetri"|"gaussian_blur"|"sharpen"|"vignette"|"tint"|"black_white"|"brightness_contrast"|"transform"|"denoise"|"speech_enhance"|"vocal_enhancer"|"highpass"|"dynamics_rack"|"parametric_eq"}}`
 - `"effects.setParam"` `{{"clip": <clipId>, "effect": "<id_or_index>", "param": "<name>", "value": <val>}}`
+- `"masks.selectSubject"` `{{"clip": <clipId>?, "x": 0.5, "y": 0.5, "mode": "object"|"person", "effect": "opacity"|"gaussian_blur"|"lumetri", "inverted": false, "feather": 6.0}}` — offline Apple Vision / contour auto-mask
+- `"masks.track"` `{{"direction": "forward"|"backward"|"both"}}` — track the selected mask across frames
 - `"graphics.newText"` `{{"text": "...", "newClip": true, "seconds": 4.0, "size": 72.0, "position": [960.0, 540.0]}}`
 - `"graphics.template.apply"` `{{"template": "builtin:title-centered"|"builtin:lower-third-slab", "values": {{...}}}}`
 - `"markers.add"` `{{"name": "...", "comment": "..."}}`
@@ -958,4 +962,75 @@ mod tests {
         assert!(is_complex_prompt("color grade this shot to look cinematic", SkillMode::All));
         assert!(is_complex_prompt("create an image of a sunset", SkillMode::All));
     }
+}
+
+/// Download the optional CoreML SAM 2 Small model package into `<data dir>/models/sam2/`.
+/// Runs in a background thread so the UI stays responsive.
+pub fn spawn_sam2_download(ctx: &egui::Context) -> AiJob {
+    let job = AiJob::default();
+    let slot = job.slot_arc();
+    let ctx_clone = ctx.clone();
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let run = move || {
+            let res = std::panic::catch_unwind(download_sam2_sync).unwrap_or_else(|_| Err("SAM 2 download failed unexpectedly".into()));
+            *slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(res);
+            ctx_clone.request_repaint();
+        };
+        if let Err(e) = std::thread::Builder::new().name("sam2-download".into()).spawn(run) {
+            *job.slot_arc().lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Err(format!("Could not start SAM 2 download: {e}")));
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (&slot, &ctx_clone);
+        *job.slot_arc().lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Err("CoreML SAM 2 download is only available on macOS.".into()));
+    }
+    job
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn download_sam2_sync() -> Result<String, String> {
+    let dir = filmcraft_engine::masks::sam2_model_dir().ok_or_else(|| "Could not resolve NephClip data directory".to_string())?;
+    std::fs::create_dir_all(&dir).map_err(|e| format!("Could not create {}: {e}", dir.display()))?;
+    let zip_path = dir.join("SAM2SmallImageEncoderFLOAT16.mlpackage.zip");
+    // Official Apple CoreML SAM 2 Small image encoder archive on Hugging Face (Apache-2.0).
+    let url = "https://huggingface.co/apple/coreml-sam2-small/resolve/main/SAM2SmallImageEncoderFLOAT16.mlpackage.zip";
+    let out = std::process::Command::new("curl")
+        .args(["-fL", "--max-time", "600", "-o"])
+        .arg(&zip_path)
+        .arg(url)
+        .output()
+        .map_err(|e| format!("Could not run curl ({e})"))?;
+    if !out.status.success() {
+        let _ = std::fs::remove_file(&zip_path);
+        return Err(format!("CoreML SAM 2 download failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
+    }
+    let unzip = std::process::Command::new("unzip")
+        .args(["-oq"])
+        .arg(&zip_path)
+        .arg("-d")
+        .arg(&dir)
+        .output()
+        .map_err(|e| format!("Could not extract SAM 2 package ({e})"))?;
+    let _ = std::fs::remove_file(&zip_path);
+    if !unzip.status.success() {
+        return Err(format!("Could not unpack CoreML SAM 2: {}", String::from_utf8_lossy(&unzip.stderr).trim()));
+    }
+    let marker = json!({
+        "model": "apple/coreml-sam2-small",
+        "license": "Apache-2.0",
+        "path": dir.display().to_string(),
+    });
+    let _ = std::fs::write(dir.join("sam2_installed.json"), marker.to_string());
+    Ok(format!("CoreML SAM 2 Small installed to {}", dir.display()))
+}
+
+/// Remove the downloaded optional CoreML SAM 2 model directory to free disk space.
+pub fn remove_sam2_models() -> Result<String, String> {
+    let dir = filmcraft_engine::masks::sam2_model_dir().ok_or_else(|| "Could not resolve NephClip data directory".to_string())?;
+    if dir.exists() {
+        std::fs::remove_dir_all(&dir).map_err(|e| format!("Could not remove {}: {e}", dir.display()))?;
+    }
+    Ok("Removed CoreML SAM 2 local model files.".into())
 }

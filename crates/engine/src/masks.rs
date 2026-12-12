@@ -14,7 +14,9 @@ use filmcraft_project::{ClipId, EffectInstance, Mask, MaskMode, MaskPath, MaskVe
 use filmcraft_time::Tick;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::sync::{Arc, Mutex};
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::commands::{CommandSpec, bad, bool_p, clip_p, f64_p, has_seq, str_p, time_p, u64_p};
 use crate::{EngineError, Result, Session};
@@ -60,8 +62,14 @@ pub(crate) fn commands() -> Vec<CommandSpec> {
         spec(
             "masks.track",
             "Track Selected Mask",
-            r#"{"clip":id?,"effect":index|id?,"mask":n?,"direction":"forward"|"backward"?,"frames":n?,"method":"position|positionRotation|positionScaleRotation"?,"wait":bool?}"#,
+            r#"{"clip":id?,"effect":index|id?,"mask":n?,"direction":"forward"|"backward"|"both"?,"frames":n?,"method":"position|positionRotation|positionScaleRotation"?,"wait":bool?}"#,
             track,
+        ),
+        spec(
+            "masks.selectSubject",
+            "Auto-Select Subject Mask",
+            r#"{"clip":id?,"effect":index|id?="opacity","x":0..1?,"y":0..1?,"mode":"object"|"person"?,"inverted":bool?,"feather":px?,"name":str?}"#,
+            select_subject,
         ),
         spec("masks.toggleVertexSmooth", "Convert Mask Vertex", r#"{"clip":id?,"effect":index|id?,"mask":n?,"vertex":n}"#, toggle_smooth),
         spec("masks.roundCorners", "Round Mask Corners", r#"{"clip":id?,"effect":index|id?,"mask":n?,"radius":px,"vertices":[n]?}"#, round_corners),
@@ -632,10 +640,12 @@ fn track(s: &mut Session, p: &Value) -> Result<Value> {
         Some(m) => TrackMethod::from_name(m).ok_or_else(|| bad("masks.track", format!("unknown method `{m}`")))?,
         None => mask.track_method,
     };
-    let backward = match str_p(p, "direction").unwrap_or("forward") {
-        "forward" => false,
-        "backward" => true,
-        d => return Err(bad("masks.track", format!("direction `{d}`: forward or backward"))),
+    let dir = str_p(p, "direction").unwrap_or("forward");
+    let (track_fwd, track_back) = match dir {
+        "forward" => (true, false),
+        "backward" => (false, true),
+        "both" => (true, true),
+        d => return Err(bad("masks.track", format!("direction `{d}`: forward, backward or both"))),
     };
     let rate = s.project.item(it.item).map(|i| i.frame_rate()).unwrap_or(seq.settings.frame_rate);
     let fd = rate.frame_duration();
@@ -643,20 +653,20 @@ fn track(s: &mut Session, p: &Value) -> Result<Value> {
     let mt0 = it.source_time_at(ph.clamp(it.start, it.end() - Tick(1)));
     let (a, b) = (it.source_time_at(it.start), it.source_time_at(it.end() - Tick(1)));
     let (lo, hi) = (a.min(b), a.max(b));
-    let room = if backward { (mt0 - lo).0 / fd.0.max(1) } else { (hi - mt0).0 / fd.0.max(1) };
-    let steps = match u64_p(p, "frames") {
-        Some(n) => (n as i64).min(room),
-        None => room,
-    }
-    .max(0) as usize;
+    let cap = u64_p(p, "frames").map(|n| n as i64);
+    let room_fwd = ((hi - mt0).0 / fd.0.max(1)).max(0);
+    let room_back = ((mt0 - lo).0 / fd.0.max(1)).max(0);
+    let steps_fwd = if track_fwd { cap.map_or(room_fwd, |n| n.min(room_fwd)) as usize } else { 0 };
+    let steps_back = if track_back { cap.map_or(room_back, |n| n.min(room_back)) as usize } else { 0 };
+    let steps = steps_fwd + steps_back;
     if steps == 0 {
-        return Err(bad("masks.track", if backward { "already at the clip's first frame" } else { "already at the clip's last frame" }));
+        return Err(bad("masks.track", if track_back && !track_fwd { "already at the clip's first frame" } else { "already at the clip's last frame" }));
     }
     let src = s.source(it.item).ok_or_else(|| EngineError::Other("the clip has no media to track".into()))?;
     let size = filmcraft_render::source_size(&s.project, it.item).ok_or_else(|| bad("masks.track", "the clip has no picture"))?;
     let scale = (TRACK_MAX_WIDTH / size.0.max(1) as f64).min(1.0) as f32;
     let id = s.jobs.iter().map(|j| j.id).max().unwrap_or(0) + 1;
-    let label = format!("Track {} ({})", mask.name, if backward { "backward" } else { "forward" });
+    let label = format!("Track {} ({dir})", mask.name);
     let job = crate::Job { id, label: label.clone(), progress: Default::default(), result: Default::default() };
     job.progress.total.store(steps as u64, std::sync::atomic::Ordering::Relaxed);
     let keys: Arc<Mutex<Vec<(Tick, MaskPath)>>> = Arc::default();
@@ -670,38 +680,42 @@ fn track(s: &mut Session, p: &Value) -> Result<Value> {
             let g = filmcraft_render::track::Gray::from_rgba8(f.width as usize, f.height as usize, &f.to_rgba8());
             Some((filmcraft_render::track::Prepared::new(g), f.width as f64 / size.0.max(1) as f64))
         };
-        let mut path = start_path;
         let mut err: Option<String> = None;
         let mut done = 0u64;
-        match gray(mt0) {
-            None => err = Some("can't decode the clip".into()),
-            Some((mut prev, mut k_prev)) => {
-                lock(&out).push((mt0, path.clone()));
-                for step in 1..=steps {
-                    if prog.cancel.load(Ordering::Relaxed) {
-                        err = Some("stopped".into());
-                        break;
-                    }
-                    let t = if backward { mt0 - Tick(fd.0 * step as i64) } else { mt0 + Tick(fd.0 * step as i64) };
-                    let Some((next, k)) = gray(t) else {
-                        err = Some(format!("can't decode frame {step}"));
-                        break;
-                    };
-                    let region: Vec<Vec2> = path.flatten(0.5).into_iter().map(|q| q * k_prev).collect();
-                    let Some(st) = filmcraft_render::track::track_step(&prev, &next, &region, method) else {
-                        err = Some(format!("lost track after {} frame(s): not enough detail inside the mask", step - 1));
-                        break;
-                    };
-                    // frame pixels → clip pixels
-                    let m = Affine::scale(1.0 / k, 1.0 / k).then_apply(&st.transform).then_apply(&Affine::scale(k_prev, k_prev));
-                    path = path.transformed(&m);
-                    lock(&out).push((t, path.clone()));
-                    done += 1;
-                    prog.done.store(done, Ordering::Relaxed);
-                    *lock(&prog.status) = format!("Frame {step} of {steps} · {} features", st.inliers);
-                    prev = next;
-                    k_prev = k;
+        lock(&out).push((mt0, start_path.clone()));
+        let passes: [(bool, usize); 2] = [(false, steps_fwd), (true, steps_back)];
+        for (backward, pass_steps) in passes {
+            if pass_steps == 0 || err.is_some() {
+                continue;
+            }
+            let Some((mut prev, mut k_prev)) = gray(mt0) else {
+                err = Some("can't decode the clip".into());
+                break;
+            };
+            let mut path = start_path.clone();
+            for step in 1..=pass_steps {
+                if prog.cancel.load(Ordering::Relaxed) {
+                    err = Some("stopped".into());
+                    break;
                 }
+                let t = if backward { mt0 - Tick(fd.0 * step as i64) } else { mt0 + Tick(fd.0 * step as i64) };
+                let Some((next, k)) = gray(t) else {
+                    err = Some(format!("can't decode frame {step}"));
+                    break;
+                };
+                let region: Vec<Vec2> = path.flatten(0.5).into_iter().map(|q| q * k_prev).collect();
+                let Some(st) = filmcraft_render::track::track_step(&prev, &next, &region, method) else {
+                    err = Some(format!("lost track after {done} frame(s): not enough detail inside the mask"));
+                    break;
+                };
+                let m = Affine::scale(1.0 / k, 1.0 / k).then_apply(&st.transform).then_apply(&Affine::scale(k_prev, k_prev));
+                path = path.transformed(&m);
+                lock(&out).push((t, path.clone()));
+                done += 1;
+                prog.done.store(done, Ordering::Relaxed);
+                *lock(&prog.status) = format!("Frame {done} of {steps} · {} features", st.inliers);
+                prev = next;
+                k_prev = k;
             }
         }
         let secs = t0.elapsed().as_secs_f64();
@@ -806,4 +820,313 @@ pub fn poll(s: &mut Session) {
         }
         i += 1;
     }
+}
+
+// ---------------------------------------------------------------- automatic subject / object masking
+
+/// Platform subject-segmentation hook (Apple Vision on macOS Apple Silicon).
+/// Returns `(normalized_contour_points, backend_name)`.
+pub type SubjectSegmenter = fn(width: u32, height: u32, rgba: &[u8], x: f64, y: f64, mode: &str) -> std::result::Result<(Vec<(f64, f64)>, String), String>;
+
+static SUBJECT_SEGMENTER: OnceLock<SubjectSegmenter> = OnceLock::new();
+
+/// Register the OS-native subject segmenter (e.g. macOS Apple Vision on the Neural Engine).
+pub fn register_subject_segmenter(f: SubjectSegmenter) {
+    let _ = SUBJECT_SEGMENTER.set(f);
+}
+
+/// Directory where the optional offline CoreML SAM 2 model files live (`<data dir>/models/sam2`).
+pub fn sam2_model_dir() -> Option<PathBuf> {
+    crate::autosave::default_data_dir().map(|d| d.join("models").join("sam2"))
+}
+
+/// Whether the optional CoreML SAM 2 model package is downloaded locally.
+pub fn sam2_installed() -> bool {
+    let Some(dir) = sam2_model_dir() else { return false };
+    dir.join("SAM2SmallImageEncoderFLOAT16.mlpackage").exists() || dir.join("sam2_installed.json").exists()
+}
+
+/// Resolve the target clip for `masks.selectSubject`: explicit `clip`, else selected video clip,
+/// else the topmost video clip under the playhead.
+fn target_clip_or_under_playhead(s: &Session, p: &Value) -> Result<ClipId> {
+    if let Ok(c) = target_clip(s, p) {
+        return Ok(c);
+    }
+    let seq = s.active_sequence().ok_or(EngineError::NoSequence)?;
+    let ph = time_p(s, p, "").unwrap_or(s.playhead());
+    for tr in seq.video_tracks.iter().rev() {
+        if tr.muted {
+            continue;
+        }
+        if let Some(it) = tr.items.iter().find(|it| ph >= it.start && ph < it.end()) {
+            return Ok(it.id);
+        }
+    }
+    Err(bad("masks.selectSubject", "place the playhead over a video clip or select one"))
+}
+
+/// Automatic offline subject/object selection at normalized `(x, y)` (defaults to center `(0.5, 0.5)`).
+/// Uses Apple Vision on macOS Apple Silicon when registered, and transparently falls back to
+/// NephClip's fast pure-Rust contour segmenter.
+fn select_subject(s: &mut Session, p: &Value) -> Result<Value> {
+    let clip = target_clip_or_under_playhead(s, p)?;
+    let seq_id = s.state.active_sequence.ok_or(EngineError::NoSequence)?;
+    let seq = s.active_sequence().ok_or(EngineError::NoSequence)?;
+    let (_, it) = seq.find_item(clip).ok_or_else(|| bad("masks.selectSubject", "no such clip"))?;
+    let it = it.clone();
+    let nx = f64_p(p, "x").filter(|v| v.is_finite()).unwrap_or(0.5).clamp(0.0, 1.0);
+    let ny = f64_p(p, "y").filter(|v| v.is_finite()).unwrap_or(0.5).clamp(0.0, 1.0);
+    let mode = str_p(p, "mode").unwrap_or("object");
+    let inverted = bool_p(p, "inverted").unwrap_or(false);
+    let feather = f64_p(p, "feather").filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(6.0);
+    let custom_name = str_p(p, "name").map(str::to_string);
+
+    let ph = time_p(s, p, "").unwrap_or(s.playhead());
+    let mt = it.source_time_at(ph.clamp(it.start, it.end() - Tick(1)));
+    let (clip_w, clip_h) = source_size(s, clip);
+
+    let (norm_pts, backend) = match s.source(it.item) {
+        Some(src) => {
+            let scale = (TRACK_MAX_WIDTH / clip_w.max(1.0)).min(1.0) as f32;
+            match src.video_frame(filmcraft_media::FrameRequest { time: mt, scale }) {
+                Ok(frame) => {
+                    let rgba = frame.to_rgba8();
+                    let vision_res = SUBJECT_SEGMENTER.get().and_then(|seg| seg(frame.width, frame.height, &rgba, nx, ny, mode).ok());
+                    match vision_res {
+                        Some((pts, name)) if pts.len() >= 3 => (pts, name),
+                        _ => segment_subject_fallback(frame.width, frame.height, &rgba, nx, ny, mode),
+                    }
+                }
+                Err(_) => (ellipse_contour(nx, ny, 0.16, 0.22), "Fallback Ellipse".into()),
+            }
+        }
+        None => (ellipse_contour(nx, ny, 0.16, 0.22), "Fallback Ellipse".into()),
+    };
+
+    let path = smooth_polygon_path(&norm_pts, clip_w, clip_h);
+    let eff = p.get("effect").cloned();
+    let mode_label = if mode.eq_ignore_ascii_case("person") { "Person" } else { "Subject" };
+
+    let (ei, mi, mask_name) = s.edit("Auto-Select Subject Mask", move |pr, st| {
+        let q = pr.sequence_mut(seq_id).ok_or(EngineError::NoSequence)?;
+        let (_, item) = q.find_item_mut(clip).ok_or(filmcraft_edit::EditError::NoItem(clip))?;
+        let ei = match effect_index(&item.effects, eff.as_ref(), None, clip) {
+            Some(i) => i,
+            None => {
+                // If caller asked for a named video effect (e.g. "gaussian_blur"), add it on the fly.
+                if let Some(eid) = eff.as_ref().and_then(Value::as_str)
+                    && let Some(def) = filmcraft_project::find_effect(eid)
+                    && def.kind == filmcraft_project::EffectKind::Video
+                    && eid != "motion"
+                {
+                    item.effects.push(def.instance());
+                    item.effects.len() - 1
+                } else {
+                    item.effects.iter().position(|e| e.effect == "opacity").ok_or_else(|| bad("masks.selectSubject", "no maskable effect on clip"))?
+                }
+            }
+        };
+        let e = &mut item.effects[ei];
+        if e.def().is_none_or(|d| d.kind != filmcraft_project::EffectKind::Video) || e.effect == "motion" {
+            return Err(bad("masks.selectSubject", "masks apply to video effects (not Motion)"));
+        }
+        let n = e.masks.len() + 1;
+        let name = custom_name.unwrap_or_else(|| format!("{mode_label} Mask ({n})"));
+        let mut mask = Mask::new(name.clone(), path);
+        mask.inverted = inverted;
+        if let Some(f) = mask.param_mut("feather") {
+            f.value = ParamValue::Float(feather);
+        }
+        e.masks.push(mask);
+        let mi = e.masks.len() - 1;
+        if !st.selection.contains(&clip) {
+            st.selection.push(clip);
+        }
+        st.selected_mask = Some(MaskSel { clip, effect: ei, mask: mi });
+        st.selected_effect = None;
+        Ok((ei, mi, name))
+    })?;
+
+    Ok(json!({
+        "clip": clip.0,
+        "effect": ei,
+        "mask": mi,
+        "name": mask_name,
+        "backend": backend,
+        "vertices": norm_pts.len(),
+        "sam2Installed": sam2_installed(),
+    }))
+}
+
+/// Convert normalized `[0, 1]` contour points into a smooth closed Bézier [`MaskPath`] in clip pixels.
+fn smooth_polygon_path(norm_pts: &[(f64, f64)], clip_w: f64, clip_h: f64) -> MaskPath {
+    let pts: Vec<Vec2> = norm_pts.iter().map(|&(x, y)| Vec2::new(x.clamp(0.0, 1.0) * clip_w, y.clamp(0.0, 1.0) * clip_h)).collect();
+    let n = pts.len();
+    if n < 3 {
+        return MaskPath::ellipse(Vec2::new(clip_w * 0.5, clip_h * 0.5), Vec2::new(clip_w * 0.2, clip_h * 0.2));
+    }
+    let mut vertices = Vec::with_capacity(n);
+    for i in 0..n {
+        let prev = pts[(i + n - 1) % n];
+        let cur = pts[i];
+        let next = pts[(i + 1) % n];
+        let tan = (next - prev) * (1.0 / 6.0);
+        vertices.push(MaskVertex::smooth(cur, tan));
+    }
+    MaskPath { vertices, closed: true }
+}
+
+/// Fast pure-Rust region-growing contour segmenter (used as instant fallback when Apple Vision
+/// finds no foreground instance or on non-macOS builds/tests).
+pub fn segment_subject_fallback(width: u32, height: u32, rgba: &[u8], nx: f64, ny: f64, _mode: &str) -> (Vec<(f64, f64)>, String) {
+    let w_src = width as usize;
+    let h_src = height as usize;
+    if w_src == 0 || h_src == 0 || rgba.len() < w_src.saturating_mul(h_src).saturating_mul(4) {
+        return (ellipse_contour(nx, ny, 0.16, 0.22), "Rust Contour".into());
+    }
+    let max_w = 160usize;
+    let step = (w_src / max_w).max(1);
+    let w = (w_src / step).max(1);
+    let h = (h_src / step).max(1);
+    let mut rgb = vec![[0u8; 3]; w.saturating_mul(h)];
+    for y in 0..h {
+        let sy = (y * step).min(h_src - 1);
+        for x in 0..w {
+            let sx = (x * step).min(w_src - 1);
+            let idx = (sy * w_src + sx) * 4;
+            if idx + 2 < rgba.len() {
+                rgb[y * w + x] = [rgba[idx], rgba[idx + 1], rgba[idx + 2]];
+            }
+        }
+    }
+    let sx = ((nx * w as f64).round() as usize).min(w - 1);
+    let sy = ((ny * h as f64).round() as usize).min(h - 1);
+    let seed = sample_seed_rgb(&rgb, w, h, sx, sy);
+
+    let total = w * h;
+    let mut mask = flood_fill_region(&rgb, w, h, sx, sy, seed, 48.0);
+    let mut area = mask.iter().filter(|&&b| b).count();
+    if area < (total / 80).max(16) {
+        mask = flood_fill_region(&rgb, w, h, sx, sy, seed, 74.0);
+        area = mask.iter().filter(|&&b| b).count();
+    }
+    if area < 16 || area > (total * 92) / 100 {
+        return (ellipse_contour(nx, ny, 0.16, 0.22), "Rust Contour".into());
+    }
+    let pts = rays_contour(w, h, &mask, 24);
+    if pts.len() >= 3 { (pts, "Rust Contour".into()) } else { (ellipse_contour(nx, ny, 0.16, 0.22), "Rust Contour".into()) }
+}
+
+fn sample_seed_rgb(rgb: &[[u8; 3]], w: usize, h: usize, sx: usize, sy: usize) -> [f64; 3] {
+    let mut sum = [0.0f64; 3];
+    let mut n = 0.0f64;
+    for dy in -2isize..=2 {
+        for dx in -2isize..=2 {
+            let x = (sx as isize + dx).clamp(0, w.saturating_sub(1) as isize) as usize;
+            let y = (sy as isize + dy).clamp(0, h.saturating_sub(1) as isize) as usize;
+            let c = rgb[y * w + x];
+            sum[0] += f64::from(c[0]);
+            sum[1] += f64::from(c[1]);
+            sum[2] += f64::from(c[2]);
+            n += 1.0;
+        }
+    }
+    [sum[0] / n.max(1.0), sum[1] / n.max(1.0), sum[2] / n.max(1.0)]
+}
+
+fn flood_fill_region(rgb: &[[u8; 3]], w: usize, h: usize, sx: usize, sy: usize, seed: [f64; 3], tol: f64) -> Vec<bool> {
+    let mut visited = vec![false; w * h];
+    let mut mask = vec![false; w * h];
+    let mut q = VecDeque::new();
+    let start = sy * w + sx;
+    visited[start] = true;
+    mask[start] = true;
+    q.push_back((sx, sy));
+    let tol_sq = tol * tol;
+    while let Some((x, y)) = q.pop_front() {
+        for (nx, ny) in [(x.wrapping_sub(1), y), (x + 1, y), (x, y.wrapping_sub(1)), (x, y + 1)] {
+            if nx >= w || ny >= h {
+                continue;
+            }
+            let idx = ny * w + nx;
+            if visited[idx] {
+                continue;
+            }
+            visited[idx] = true;
+            let c = rgb[idx];
+            let dr = f64::from(c[0]) - seed[0];
+            let dg = f64::from(c[1]) - seed[1];
+            let db = f64::from(c[2]) - seed[2];
+            if dr * dr + dg * dg + db * db <= tol_sq {
+                mask[idx] = true;
+                q.push_back((nx, ny));
+            }
+        }
+    }
+    mask
+}
+
+fn rays_contour(w: usize, h: usize, mask: &[bool], rays: usize) -> Vec<(f64, f64)> {
+    let mut sum_x = 0.0f64;
+    let mut sum_y = 0.0f64;
+    let mut count = 0usize;
+    for y in 0..h {
+        for x in 0..w {
+            if mask[y * w + x] {
+                sum_x += x as f64;
+                sum_y += y as f64;
+                count += 1;
+            }
+        }
+    }
+    if count < 16 || rays < 3 {
+        return Vec::new();
+    }
+    let cx = sum_x / count as f64;
+    let cy = sum_y / count as f64;
+    let mut radii = vec![0.0f64; rays];
+    let inv_step = rays as f64 / std::f64::consts::TAU;
+    for y in 0..h {
+        for x in 0..w {
+            if !mask[y * w + x] {
+                continue;
+            }
+            let dx = x as f64 - cx;
+            let dy = y as f64 - cy;
+            let mut angle = dy.atan2(dx);
+            if angle < 0.0 {
+                angle += std::f64::consts::TAU;
+            }
+            let bin = ((angle * inv_step).floor() as usize) % rays;
+            let dist = dx.hypot(dy);
+            if dist > radii[bin] {
+                radii[bin] = dist;
+            }
+        }
+    }
+    let mean_r = radii.iter().copied().filter(|&r| r > 0.0).sum::<f64>() / radii.iter().filter(|&&r| r > 0.0).count().max(1) as f64;
+    for r in &mut radii {
+        if *r <= 0.0 {
+            *r = mean_r;
+        }
+    }
+    let mut pts = Vec::with_capacity(rays);
+    let wf = w.max(1) as f64;
+    let hf = h.max(1) as f64;
+    for i in 0..rays {
+        let r = 0.2 * radii[(i + rays - 1) % rays] + 0.6 * radii[i] + 0.2 * radii[(i + 1) % rays];
+        let angle = (i as f64 + 0.5) * (std::f64::consts::TAU / rays as f64);
+        pts.push((((cx + r * angle.cos()) / wf).clamp(0.0, 1.0), ((cy + r * angle.sin()) / hf).clamp(0.0, 1.0)));
+    }
+    pts
+}
+
+fn ellipse_contour(cx: f64, cy: f64, rx: f64, ry: f64) -> Vec<(f64, f64)> {
+    const N: usize = 16;
+    (0..N)
+        .map(|i| {
+            let a = (i as f64) * (std::f64::consts::TAU / N as f64);
+            ((cx + rx * a.cos()).clamp(0.0, 1.0), (cy + ry * a.sin()).clamp(0.0, 1.0))
+        })
+        .collect()
 }
