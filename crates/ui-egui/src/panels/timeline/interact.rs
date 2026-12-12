@@ -333,7 +333,7 @@ fn hover_cursor(app: &mut FilmcraftApp, ui: &mut egui::Ui, seq: &Sequence, layou
                 (_, Grab::Other(Hit::WorkArea { edge: None })) => CursorIcon::Grab,
                 (_, Grab::Volume { .. }) if tool == Tool::Pen || mods.command => CursorIcon::Crosshair,
                 (_, Grab::Volume { .. }) => CursorIcon::ResizeVertical,
-                (Tool::Razor, Grab::Other(Hit::Clip { .. })) => CursorIcon::Crosshair,
+                (Tool::Razor, _) => CursorIcon::None,
                 (Tool::Slip | Tool::Slide, Grab::Other(Hit::Clip { .. })) => CursorIcon::ResizeHorizontal,
                 (Tool::Hand, _) => CursorIcon::Grab,
                 (Tool::Zoom, _) => CursorIcon::ZoomIn,
@@ -345,7 +345,7 @@ fn hover_cursor(app: &mut FilmcraftApp, ui: &mut egui::Ui, seq: &Sequence, layou
         if let Grab::Edge { track, clip, edge, kind } = g {
             crate::panels::trim_monitor::paint_hover_bracket(ui.painter(), seq, layout, track, clip, edge, kind);
         }
-        // razor preview line with full timeline snapping guide (clip edges, playhead, markers)
+        // razor preview line with full timeline snapping guide + linked video/audio preview + razor cursor
         if tool == Tool::Razor {
             let raw = rate.snap_nearest(layout.tick_at(p.x));
             let snapped = snap(app, seq, layout, raw, &[]);
@@ -357,20 +357,42 @@ fn hover_cursor(app: &mut FilmcraftApp, ui: &mut egui::Ui, seq: &Sequence, layou
                 let y1 = layout.rows.last().map_or(layout.content.max.y, |r| r.rect.max.y);
                 ui.painter().line_segment([pos2(x, y0), pos2(x, y1)], Stroke::new(1.5, app.tokens.accent));
             }
-            let target_track = match g {
-                Grab::Other(Hit::Clip { track, .. }) | Grab::Edge { track, .. } => Some(track),
+            let hovered_clip = match g {
+                Grab::Other(Hit::Clip { track, clip, .. }) | Grab::Edge { track, clip, .. } => Some((track, clip)),
                 _ => None,
             };
             if mods.shift {
                 let y0 = layout.rows.first().map_or(layout.content.min.y, |r| r.rect.min.y);
                 let y1 = layout.rows.last().map_or(layout.content.max.y, |r| r.rect.max.y);
                 ui.painter().line_segment([pos2(x, y0), pos2(x, y1)], Stroke::new(1.5, Color32::WHITE));
-            } else if let Some(track) = target_track
-                && let Some(row) = layout.rows.iter().find(|r| r.track == track)
-            {
+            } else if let Some((track, clip)) = hovered_clip {
                 let col = if did_snap { app.tokens.accent } else { Color32::WHITE };
-                ui.painter().line_segment([pos2(x, row.rect.min.y), pos2(x, row.rect.max.y)], Stroke::new(1.5, col));
+                // Collect tracks to show the cut line on: hovered track + linked audio/video partners
+                // when Linked Selection is checked (and Alt is not held).
+                let mut target_tracks = vec![track];
+                if app.session.state.linked_selection
+                    && !mods.alt
+                    && let Some((_, it)) = seq.find_item(clip)
+                    && let Some(link_id) = it.link
+                {
+                    for tr in seq.all_tracks() {
+                        if tr.items.iter().any(|o| o.link == Some(link_id)) && !target_tracks.contains(&tr.id) {
+                            target_tracks.push(tr.id);
+                        }
+                    }
+                }
+                for tr_id in target_tracks {
+                    if let Some(row) = layout.rows.iter().find(|r| r.track == tr_id) {
+                        ui.painter().line_segment([pos2(x, row.rect.min.y), pos2(x, row.rect.max.y)], Stroke::new(1.5, col));
+                    }
+                }
             }
+            // Paint crisp original razor-blade cursor at the pointer position
+            let icon_center = pos2(p.x + 7.0, p.y - 7.0);
+            let shadow_rect = Rect::from_center_size(pos2(icon_center.x + 1.0, icon_center.y + 1.0), vec2(18.0, 18.0));
+            let icon_rect = Rect::from_center_size(icon_center, vec2(18.0, 18.0));
+            crate::icons::paint(ui.painter(), shadow_rect, crate::icons::Icon::Razor, Color32::from_black_alpha(190));
+            crate::icons::paint(ui.painter(), icon_rect, crate::icons::Icon::Razor, Color32::WHITE);
         }
     }
 }

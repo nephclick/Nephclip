@@ -1634,8 +1634,11 @@ pub fn show_quick_bar(app: &mut FilmcraftApp, ctx: &egui::Context) -> bool {
     }
 
     let screen = ctx.content_rect();
+    let focus_id = egui::Id::new("nephclip-quick-ai-focused");
+    let already_focused: bool = ctx.data(|x| x.get_temp(focus_id)).unwrap_or(false);
     egui::Window::new("✨ Quick AI Edit (Cmd+Shift+B)")
         .id(egui::Id::unique("NephClip Quick AI Bar"))
+        .open(&mut open)
         .collapsible(false)
         .resizable(false)
         .title_bar(true)
@@ -1649,10 +1652,11 @@ pub fn show_quick_bar(app: &mut FilmcraftApp, ctx: &egui::Context) -> bool {
                 let input = ui.add(
                     egui::TextEdit::singleline(&mut d.edit_prompt)
                         .hint_text("Tell AI what to do: cut here, fix sound, color grade, create image, cut silences…")
-                        .desired_width(440.0),
+                        .desired_width(430.0),
                 );
-                if input.gained_focus() || !ui.ctx().memory(|m| m.focused().is_some()) {
+                if !already_focused {
                     input.request_focus();
+                    ctx.data_mut(|x| x.insert_temp(focus_id, true));
                 }
                 let enter = input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 let run_clicked = primary(ui, &t, "Run", !busy && !d.edit_prompt.trim().is_empty()).clicked();
@@ -1743,6 +1747,7 @@ pub fn show_quick_bar(app: &mut FilmcraftApp, ctx: &egui::Context) -> bool {
 
     ctx.data_mut(|x| x.insert_temp(draft_id, d));
     if !open && app.dialog == Some(crate::Dialog::AiQuickEdit) {
+        ctx.data_mut(|x| x.insert_temp(focus_id, false));
         app.dialog = None;
     }
     open
